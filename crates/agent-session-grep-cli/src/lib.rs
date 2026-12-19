@@ -3591,6 +3591,16 @@ const PROVIDER_DISCOVERY_ROOTS: &[(&str, &str, &str)] = &[
     ("cline", ".cline/data/tasks", "json"),
 ];
 
+/// Directory names discovery must not descend into, per provider.
+fn discovery_skip_dirs(provider_id: &str) -> &'static [&'static str] {
+    match provider_id {
+        // Antigravity also writes `logs/chunks/**`: fixed-size slices of the transcript
+        // that cut through lines and UTF-8 characters, so no provider can probe them.
+        "antigravity" => &["chunks"],
+        _ => &[],
+    }
+}
+
 /// 解析当前用户 home 目录下某 provider 的规范化 transcript 数据根。
 ///
 /// 与 [`installation_namespace`] 复用同一组 marker 常量（`.claude` / `.codex`）。
@@ -3772,7 +3782,11 @@ fn registered_provider_hints(
 /// provider 的源设置 `relation_complete = false`，从而不推导 tombstone（R2）。
 ///
 /// 不跟随符号链接（避免循环 / 越出数据根）；不读取文件内容，只枚举路径。
-fn discover_provider_sources(root: &std::path::Path, extension: &str) -> (Vec<String>, bool) {
+fn discover_provider_sources(
+    root: &std::path::Path,
+    extension: &str,
+    skip_dirs: &[&str],
+) -> (Vec<String>, bool) {
     let mut paths = Vec::new();
     let mut complete = true;
     let root_type = match std::fs::symlink_metadata(root) {
@@ -3812,7 +3826,13 @@ fn discover_provider_sources(root: &std::path::Path, extension: &str) -> (Vec<St
                 continue;
             }
             if file_type.is_dir() {
-                stack.push(path);
+                let skipped = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| skip_dirs.contains(&name));
+                if !skipped {
+                    stack.push(path);
+                }
             } else if file_type.is_file()
                 && path.extension().and_then(|e| e.to_str()) == Some(extension)
             {
@@ -3883,7 +3903,8 @@ fn sync_discover(
         let mut complete = !roots.is_empty();
         if let Some(extension) = extension {
             for root in roots.into_values() {
-                let (found, root_complete) = discover_provider_sources(&root, extension);
+                let (found, root_complete) =
+                    discover_provider_sources(&root, extension, discovery_skip_dirs(&pid));
                 for path in found {
                     let key =
                         agent_session_grep_application::relocation::normalize_absolute_path(&path)
@@ -5992,10 +6013,39 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("one.jsonl"), b"fixture").unwrap();
         std::fs::write(nested.join("two.txt"), b"not a source").unwrap();
-        let (paths, complete) = discover_provider_sources(dir.path(), "jsonl");
+        let (paths, complete) = discover_provider_sources(dir.path(), "jsonl", &[]);
         assert!(complete);
         assert_eq!(paths.len(), 1);
         assert!(paths[0].ends_with("nested/one.jsonl"));
+    }
+
+    #[test]
+    fn discover_provider_sources_skips_named_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("session").join("logs");
+        let chunks = logs.join("chunks").join("transcript");
+        std::fs::create_dir_all(&chunks).unwrap();
+        std::fs::write(logs.join("transcript.jsonl"), b"fixture").unwrap();
+        std::fs::write(chunks.join("00000001.jsonl"), b"fixture").unwrap();
+
+        let (paths, complete) = discover_provider_sources(dir.path(), "jsonl", &["chunks"]);
+        assert!(complete);
+        assert_eq!(
+            paths.len(),
+            1,
+            "chunk slices must not be sources: {paths:?}"
+        );
+        assert!(paths[0].ends_with("logs/transcript.jsonl"));
+        assert_eq!(
+            discover_provider_sources(dir.path(), "jsonl", &[]).0.len(),
+            2
+        );
+    }
+
+    #[test]
+    fn discovery_skips_chunk_slices_only_for_antigravity() {
+        assert_eq!(discovery_skip_dirs("antigravity"), &["chunks"]);
+        assert!(discovery_skip_dirs("claude-code").is_empty());
     }
 
     #[test]
@@ -6009,7 +6059,7 @@ mod tests {
         std::fs::write(dir.path().join("opencode.db-shm"), b"fixture").unwrap();
         std::fs::write(dir.path().join("notes.jsonl"), b"fixture").unwrap();
 
-        let (paths, complete) = discover_provider_sources(dir.path(), "db");
+        let (paths, complete) = discover_provider_sources(dir.path(), "db", &[]);
         assert!(complete);
         assert_eq!(paths.len(), 1, "只应收到 opencode.db，实际 {paths:?}");
         assert!(paths[0].ends_with("opencode.db"));
@@ -6023,8 +6073,16 @@ mod tests {
         std::fs::write(dir.path().join("a.json"), b"fixture").unwrap();
         std::fs::write(dir.path().join("b.dbx"), b"fixture").unwrap();
 
-        assert!(discover_provider_sources(dir.path(), "jsonl").0.is_empty());
-        assert!(discover_provider_sources(dir.path(), "db").0.is_empty());
+        assert!(
+            discover_provider_sources(dir.path(), "jsonl", &[])
+                .0
+                .is_empty()
+        );
+        assert!(
+            discover_provider_sources(dir.path(), "db", &[])
+                .0
+                .is_empty()
+        );
     }
 
     #[cfg(unix)]
@@ -6037,7 +6095,7 @@ mod tests {
         let linked_root = dir.path().join("linked-root");
         std::os::unix::fs::symlink(&real_root, &linked_root).unwrap();
 
-        let (paths, complete) = discover_provider_sources(&linked_root, "jsonl");
+        let (paths, complete) = discover_provider_sources(&linked_root, "jsonl", &[]);
         assert!(paths.is_empty());
         assert!(!complete);
     }
