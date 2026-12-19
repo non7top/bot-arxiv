@@ -755,9 +755,9 @@ impl ProviderAdapter for ClaudeCodeAdapter {
     }
 
     fn probe(&self, bytes: &[u8]) -> Result<ProbeResult, ProviderError> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|e| ProviderError::StructuralFatal(format!("not valid UTF-8: {e}")))?;
-        // UTF-8 BOM（Windows 编辑器常见）不属于 JSON 语法：先剥离再逐行判定。
+        let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
+        let text: &str = &decoded;
+        // UTF-8 BOM (common from Windows editors) is not JSON syntax: strip it before judging lines.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
         let mut matched = Vec::new();
@@ -908,15 +908,21 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         let mut pending_calls: Vec<PendingToolCall> = Vec::new();
 
         while let Some(line) = lines.next_record()? {
-            // 行负载已由 BoundedLineReader 剥离 \n/\r 与首行 BOM，span 仍以
-            // 快照字节为坐标系（start/end 与整段 parse 逐字节一致）。
-            let parse_line = std::str::from_utf8(line.bytes)
-                .map_err(|e| ProviderError::StructuralFatal(format!("not valid UTF-8: {e}")))?;
+            // BoundedLineReader already stripped \n/\r and the first-line BOM; spans
+            // keep snapshot byte coordinates (start/end match a whole-slice parse).
+            let (decoded, lossy) = agent_session_grep_ports::decode_lossy(line.bytes);
+            let parse_line: &str = &decoded;
             let line_no = line.number - 1;
             let start = line.start;
             let end = line.end;
             if parse_line.trim().is_empty() {
                 continue;
+            }
+            if lossy {
+                report.diagnostics.push(format!(
+                    "line {}: invalid UTF-8 replaced with U+FFFD",
+                    line_no + 1
+                ));
             }
             // Prefilter (adapted from claude-historian-mcp, MIT): skip
             // deserialization for records whose type marker is a known
@@ -1279,6 +1285,38 @@ mod tests {
     fn probe_rejects_empty() {
         let err = ClaudeCodeAdapter::new().probe(b"   \n  \n").unwrap_err();
         assert!(matches!(err, ProviderError::AmbiguousVariant(_)));
+    }
+
+    #[test]
+    fn probe_accepts_invalid_utf8_in_the_sample() {
+        let mut input = SAMPLE.as_bytes().to_vec();
+        input.extend_from_slice(
+            b"\n{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"bad \xff byte\"}}\n",
+        );
+        let r = ClaudeCodeAdapter::new().probe(&input).unwrap();
+        assert_eq!(r.variant_id, VARIANT_ID);
+    }
+
+    #[test]
+    fn parse_keeps_text_around_invalid_utf8() {
+        let mut input = Vec::new();
+        input.extend_from_slice(
+            br#"{"type":"user","uuid":"u1","sessionId":"s1","message":{"role":"user","content":"before "#,
+        );
+        input.push(0xFF);
+        input.extend_from_slice(br#" after"}}"#);
+        input.push(b'\n');
+        input.extend_from_slice(
+            br#"{"type":"user","uuid":"u2","sessionId":"s1","message":{"role":"user","content":"next"}}"#,
+        );
+        let mut sink = CollectingSink::default();
+        let report = ClaudeCodeAdapter::new()
+            .parse(&input, &mut sink)
+            .expect("invalid UTF-8 must not fail the file");
+        let texts: Vec<&str> = sink.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["before \u{fffd} after", "next"]);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.diagnostics.len(), 1, "{:?}", report.diagnostics);
     }
 
     #[test]
