@@ -138,8 +138,8 @@ impl ProviderAdapter for OpenHermesAdapter {
 
 /// Probe the `hermes/session-json-v1` document variant (unchanged behaviour).
 fn probe_session_json(bytes: &[u8]) -> Result<ProbeResult, ProviderError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| ProviderError::AmbiguousVariant("not valid UTF-8".into()))?;
+    let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
+    let text: &str = &decoded;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
     if text.is_empty() {
         return Err(ProviderError::AmbiguousVariant(
@@ -213,8 +213,8 @@ fn parse_session_json(
     bytes: &[u8],
     sink: &mut dyn CanonicalEventSink,
 ) -> Result<ParseReport, ProviderError> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|e| ProviderError::StructuralFatal(format!("not valid UTF-8: {e}")))?;
+    let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
+    let text: &str = &decoded;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let session: HermesSessionFile = serde_json::from_str(text)
         .map_err(|e| ProviderError::StructuralFatal(format!("not a Hermes session JSON: {e}")))?;

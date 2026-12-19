@@ -61,8 +61,8 @@ impl ProviderAdapter for ClineAdapter {
     }
 
     fn probe(&self, bytes: &[u8]) -> Result<ProbeResult, ProviderError> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|e| ProviderError::StructuralFatal(format!("not valid UTF-8: {e}")))?;
+        let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
+        let text: &str = &decoded;
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
         let mut matched = Vec::new();
@@ -142,8 +142,8 @@ impl ProviderAdapter for ClineAdapter {
         bytes: &[u8],
         sink: &mut dyn CanonicalEventSink,
     ) -> Result<ParseReport, ProviderError> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|e| ProviderError::StructuralFatal(format!("not valid UTF-8: {e}")))?;
+        let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
+        let text: &str = &decoded;
 
         let value: serde_json::Value = serde_json::from_str(text)
             .map_err(|e| ProviderError::StructuralFatal(format!("not valid JSON: {e}")))?;
