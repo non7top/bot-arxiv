@@ -6740,6 +6740,51 @@ fn sync_discover_tombstones_removed_source_on_complete_scan() {
 }
 
 #[test]
+fn sync_discover_skips_a_broken_source_and_indexes_the_rest() {
+    let (home_dir, home) = discover_env();
+    let (_db_dir, db) = temp_db("discover-broken-source");
+    let proj = home_dir.path().join(".claude").join("projects").join("p1");
+    std::fs::create_dir_all(&proj).expect("create claude proj dir");
+    std::fs::write(
+        proj.join("good.jsonl"),
+        format!("{}\n", claude_fixture("\"survivor of a broken neighbour\"")),
+    )
+    .expect("write good fixture");
+    let broken = proj.join("broken.jsonl");
+    std::fs::write(&broken, "this is not a transcript\n").expect("write broken fixture");
+
+    let out = run_with_home(&db, &home, &["sync", "--discover"]);
+    assert!(
+        out.status.success(),
+        "discover must survive a broken source: {}",
+        stdout(&out)
+    );
+    let frame = parse_first_line(&out);
+    assert_eq!(frame["outcome"], "success", "{frame}");
+    assert_eq!(frame["data"]["unreadable"], 1, "{frame}");
+    let warnings = frame["warnings"].to_string();
+    assert!(
+        warnings.contains("skipped - nothing was committed"),
+        "{frame}"
+    );
+    assert!(
+        !warnings.contains("broken.jsonl"),
+        "diagnostic must not name a path: {frame}"
+    );
+
+    let out = run_with_home(&db, &home, &["search", "survivor"]);
+    assert!(
+        stdout(&out).contains("msg_v1_"),
+        "good source indexed: {}",
+        stdout(&out)
+    );
+
+    // An explicit sync of the same file still fails loudly.
+    let out = run_with_home(&db, &home, &["sync", broken.to_str().expect("utf-8 path")]);
+    assert!(!out.status.success(), "explicit sync must still fail");
+}
+
+#[test]
 #[cfg(unix)]
 fn sync_discover_partial_scan_does_not_tombstone() {
     let (home_dir, home) = discover_env();

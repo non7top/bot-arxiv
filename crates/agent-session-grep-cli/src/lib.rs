@@ -3591,6 +3591,16 @@ const PROVIDER_DISCOVERY_ROOTS: &[(&str, &str, &str)] = &[
     ("cline", ".cline/data/tasks", "json"),
 ];
 
+/// Directory names discovery must not descend into, per provider.
+fn discovery_skip_dirs(provider_id: &str) -> &'static [&'static str] {
+    match provider_id {
+        // Antigravity also writes `logs/chunks/**`: fixed-size slices of the transcript
+        // that cut through lines and UTF-8 characters, so no provider can probe them.
+        "antigravity" => &["chunks"],
+        _ => &[],
+    }
+}
+
 /// 解析当前用户 home 目录下某 provider 的规范化 transcript 数据根。
 ///
 /// 与 [`installation_namespace`] 复用同一组 marker 常量（`.claude` / `.codex`）。
@@ -3772,7 +3782,11 @@ fn registered_provider_hints(
 /// provider 的源设置 `relation_complete = false`，从而不推导 tombstone（R2）。
 ///
 /// 不跟随符号链接（避免循环 / 越出数据根）；不读取文件内容，只枚举路径。
-fn discover_provider_sources(root: &std::path::Path, extension: &str) -> (Vec<String>, bool) {
+fn discover_provider_sources(
+    root: &std::path::Path,
+    extension: &str,
+    skip_dirs: &[&str],
+) -> (Vec<String>, bool) {
     let mut paths = Vec::new();
     let mut complete = true;
     let root_type = match std::fs::symlink_metadata(root) {
@@ -3812,7 +3826,13 @@ fn discover_provider_sources(root: &std::path::Path, extension: &str) -> (Vec<St
                 continue;
             }
             if file_type.is_dir() {
-                stack.push(path);
+                let skipped = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| skip_dirs.contains(&name));
+                if !skipped {
+                    stack.push(path);
+                }
             } else if file_type.is_file()
                 && path.extension().and_then(|e| e.to_str()) == Some(extension)
             {
@@ -3883,7 +3903,8 @@ fn sync_discover(
         let mut complete = !roots.is_empty();
         if let Some(extension) = extension {
             for root in roots.into_values() {
-                let (found, root_complete) = discover_provider_sources(&root, extension);
+                let (found, root_complete) =
+                    discover_provider_sources(&root, extension, discovery_skip_dirs(&pid));
                 for path in found {
                     let key =
                         agent_session_grep_application::relocation::normalize_absolute_path(&path)
@@ -4816,6 +4837,7 @@ fn sync_files_inner(
     let mut message_count = 0usize;
     let mut skipped_count = 0usize;
     let mut retained_count = 0usize;
+    let mut unreadable_count = 0usize;
     let mut diagnostic_count = 0usize;
     let mut diagnostics = Vec::new();
     // Env-gated measurement scaffolding; zero-cost unless ASG_INDEX_TRACE is set.
@@ -4862,8 +4884,27 @@ fn sync_files_inner(
         trace_namespace += trace::elapsed(trace_started);
         let path_ref = std::path::Path::new(path);
         let trace_started = trace::begin();
-        let snap = capture(path_ref).map_err(ProtocolError::from)?;
-        let source = open_snapshot_source(path_ref, &snap).map_err(ProtocolError::from)?;
+        // A discovered source that cannot be read is reported and skipped; only an explicit
+        // `sync <file>` fails on it.
+        let discovered = discovered_provider_ids.contains_key(path);
+        let captured = capture(path_ref)
+            .and_then(|snap| open_snapshot_source(path_ref, &snap).map(|source| (snap, source)));
+        let (snap, source) = match captured {
+            Ok(pair) => pair,
+            Err(error) if discovered => {
+                let error = ProtocolError::from(error);
+                diagnostics.push(unreadable_source_diagnostic(
+                    index,
+                    paths.len(),
+                    hint,
+                    &error.message,
+                ));
+                diagnostic_count += 1;
+                unreadable_count += 1;
+                continue;
+            }
+            Err(error) => return Err(ProtocolError::from(error).into()),
+        };
         trace_capture += trace::elapsed(trace_started);
         let cached_scan = cached.get(path);
         let cached_fp = cached_scan.and_then(|(_, fp, _)| fp.clone());
@@ -4969,7 +5010,21 @@ fn sync_files_inner(
             // 显式 sync 撞 tie 的分裂。路径不在任何登记根下时仍为 None，走全
             // registry probe。
             let trace_started = trace::begin();
-            let (staged, variant) = stage_with_source(&source, hint)?;
+            let (staged, variant) = match stage_with_source(&source, hint) {
+                Ok(pair) => pair,
+                Err(CliError(error)) if discovered => {
+                    diagnostics.push(unreadable_source_diagnostic(
+                        index,
+                        paths.len(),
+                        hint,
+                        &error.message,
+                    ));
+                    diagnostic_count += 1;
+                    unreadable_count += 1;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             trace_stage += trace::elapsed(trace_started);
             (Some(staged), Some(variant))
         };
@@ -5107,21 +5162,39 @@ fn sync_files_inner(
         ),
     );
     let source_count = paths.len() + synthetic_batches.len();
-    Ok((
-        serde_json::json!({
-            "sources": source_count,
-            "emitted": message_count,
-            "messages": message_count,
-            "committed": committed,
-            "unchanged": if changed { unchanged_messages } else { message_count + unchanged_messages },
-            "retained": retained_count,
-            "deferred": deferred_paths.len(),
-            "skipped": skipped_count,
-            "diagnostics": diagnostic_count,
-            "generation": generation,
-        }),
-        warnings,
-    ))
+    let mut data = serde_json::json!({
+        "sources": source_count,
+        "emitted": message_count,
+        "messages": message_count,
+        "committed": committed,
+        "unchanged": if changed { unchanged_messages } else { message_count + unchanged_messages },
+        "retained": retained_count,
+        "deferred": deferred_paths.len(),
+        "skipped": skipped_count,
+        "diagnostics": diagnostic_count,
+        "generation": generation,
+    });
+    if unreadable_count > 0 {
+        data["unreadable"] = serde_json::json!(unreadable_count);
+    }
+    Ok((data, warnings))
+}
+
+/// Diagnostic for a discovered source that was skipped. It names no path, like the other
+/// sync diagnostics, so the message is safe to print.
+fn unreadable_source_diagnostic(
+    index: usize,
+    total: usize,
+    provider: Option<&str>,
+    reason: &str,
+) -> String {
+    format!(
+        "source {} of {} ({}): {reason}; skipped - nothing was committed for it and any \
+         previously indexed content is untouched",
+        index + 1,
+        total,
+        provider.unwrap_or("unknown provider")
+    )
 }
 
 /// 复核每个源的快照，把"读取期间字节发生变化"的源从提交批次里摘掉，返回被推迟
@@ -5992,10 +6065,39 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("one.jsonl"), b"fixture").unwrap();
         std::fs::write(nested.join("two.txt"), b"not a source").unwrap();
-        let (paths, complete) = discover_provider_sources(dir.path(), "jsonl");
+        let (paths, complete) = discover_provider_sources(dir.path(), "jsonl", &[]);
         assert!(complete);
         assert_eq!(paths.len(), 1);
         assert!(paths[0].ends_with("nested/one.jsonl"));
+    }
+
+    #[test]
+    fn discover_provider_sources_skips_named_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("session").join("logs");
+        let chunks = logs.join("chunks").join("transcript");
+        std::fs::create_dir_all(&chunks).unwrap();
+        std::fs::write(logs.join("transcript.jsonl"), b"fixture").unwrap();
+        std::fs::write(chunks.join("00000001.jsonl"), b"fixture").unwrap();
+
+        let (paths, complete) = discover_provider_sources(dir.path(), "jsonl", &["chunks"]);
+        assert!(complete);
+        assert_eq!(
+            paths.len(),
+            1,
+            "chunk slices must not be sources: {paths:?}"
+        );
+        assert!(paths[0].ends_with("logs/transcript.jsonl"));
+        assert_eq!(
+            discover_provider_sources(dir.path(), "jsonl", &[]).0.len(),
+            2
+        );
+    }
+
+    #[test]
+    fn discovery_skips_chunk_slices_only_for_antigravity() {
+        assert_eq!(discovery_skip_dirs("antigravity"), &["chunks"]);
+        assert!(discovery_skip_dirs("claude-code").is_empty());
     }
 
     #[test]
@@ -6009,7 +6111,7 @@ mod tests {
         std::fs::write(dir.path().join("opencode.db-shm"), b"fixture").unwrap();
         std::fs::write(dir.path().join("notes.jsonl"), b"fixture").unwrap();
 
-        let (paths, complete) = discover_provider_sources(dir.path(), "db");
+        let (paths, complete) = discover_provider_sources(dir.path(), "db", &[]);
         assert!(complete);
         assert_eq!(paths.len(), 1, "只应收到 opencode.db，实际 {paths:?}");
         assert!(paths[0].ends_with("opencode.db"));
@@ -6023,8 +6125,16 @@ mod tests {
         std::fs::write(dir.path().join("a.json"), b"fixture").unwrap();
         std::fs::write(dir.path().join("b.dbx"), b"fixture").unwrap();
 
-        assert!(discover_provider_sources(dir.path(), "jsonl").0.is_empty());
-        assert!(discover_provider_sources(dir.path(), "db").0.is_empty());
+        assert!(
+            discover_provider_sources(dir.path(), "jsonl", &[])
+                .0
+                .is_empty()
+        );
+        assert!(
+            discover_provider_sources(dir.path(), "db", &[])
+                .0
+                .is_empty()
+        );
     }
 
     #[cfg(unix)]
@@ -6037,7 +6147,7 @@ mod tests {
         let linked_root = dir.path().join("linked-root");
         std::os::unix::fs::symlink(&real_root, &linked_root).unwrap();
 
-        let (paths, complete) = discover_provider_sources(&linked_root, "jsonl");
+        let (paths, complete) = discover_provider_sources(&linked_root, "jsonl", &[]);
         assert!(paths.is_empty());
         assert!(!complete);
     }
