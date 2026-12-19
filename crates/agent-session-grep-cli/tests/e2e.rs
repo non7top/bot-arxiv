@@ -4125,6 +4125,26 @@ fn context_derived_view_respects_final_robot_byte_budget() {
 }
 
 #[test]
+fn context_works_for_a_claude_session_containing_injected_noise() {
+    let (dir, db) = temp_db("context-noise");
+    let noise = r#"{"type":"user","uuid":"d2000000-0000-4000-8000-0000000000a1","parentUuid":null,"sessionId":"d2000000-0000-4000-8000-000000000001","timestamp":"2026-08-14T01:00:00.000Z","message":{"role":"user","content":"<system-reminder>synthetic reminder</system-reminder>"}}"#;
+    let real = r#"{"type":"user","uuid":"d2000000-0000-4000-8000-0000000000a2","parentUuid":"d2000000-0000-4000-8000-0000000000a1","sessionId":"d2000000-0000-4000-8000-000000000001","timestamp":"2026-08-14T01:00:01.000Z","message":{"role":"user","content":"a real question"}}"#;
+    let path = dir.path().join("noise.jsonl");
+    std::fs::write(&path, format!("{noise}\n{real}\n")).expect("write fixture");
+
+    let out = run(&db, &["sync", path.to_str().expect("utf-8 path")]);
+    assert!(out.status.success(), "sync failed: {}", stdout(&out));
+    let frame = parse_first_line(&out);
+    assert_eq!(frame["data"]["skipped"], 0, "filtered noise: {frame}");
+
+    let session_wire = session_wire_for_message(&db, "msg_v1_d2000000-0000-4000-8000-0000000000a2");
+    let out = run(&db, &["context", &session_wire]);
+    assert!(out.status.success(), "context failed: {}", stdout(&out));
+    let frame = parse_first_line(&out);
+    assert_eq!(frame["outcome"], "success", "{frame}");
+}
+
+#[test]
 fn context_assembles_mainline_branch_with_evidence() {
     let (dir, db) = temp_db("context-mainline");
     let (fixture_path, content, anchor_message) = write_context_fixture(dir.path());

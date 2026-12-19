@@ -1003,14 +1003,15 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             let body = msg
                 .content
                 .to_plain_text(rec.is_meta, rec.session_kind.is_some());
-            // 伪 user 消息过滤（检索层保守白名单）：Claude Code 以 user 角色
-            // 落盘的系统注入记录（system-reminder、本地命令封套、中断标记等）
-            // 不进索引，计入 skipped（record_recoverable）。只认明确前缀/整行
-            // 形状，绝不语义猜测；规则出处见 claude_user_noise_kind。
+            // Pseudo-user message filter (conservative allowlist): records Claude Code stores
+            // with the user role but injects itself (system-reminder, local-command
+            // envelopes, interrupt markers) are not indexed. Only explicit prefixes or
+            // whole-line shapes match, never semantic guesses; see claude_user_noise_kind.
             if role == "user"
                 && let Some(kind) = claude_user_noise_kind(body.trim())
             {
-                report.skipped += 1;
+                // Deliberate filtering, not a parse defect: counting it in `skipped` marks
+                // the source's relations incomplete and breaks `context` for the session.
                 report.diagnostics.push(format!(
                     "line {}: user message with injected noise envelope ({kind}), skipped",
                     line_no + 1
@@ -1717,12 +1718,15 @@ mod tests {
                 report.committed, 0,
                 "noise must not be committed: {noise:?}"
             );
-            assert_eq!(report.skipped, 1, "noise must be skipped: {noise:?}");
+            assert_eq!(
+                report.skipped, 0,
+                "filtered noise is not a parse defect: {noise:?}"
+            );
             assert!(texts.is_empty(), "noise must not be indexed: {noise:?}");
             assert_eq!(
                 report.diagnostics.len(),
                 1,
-                "one diagnostic per skip: {noise:?}"
+                "one diagnostic per filtered line: {noise:?}"
             );
         }
     }
