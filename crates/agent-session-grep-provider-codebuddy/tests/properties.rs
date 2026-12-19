@@ -779,9 +779,11 @@ fn prop_golden_mutations_never_panic_nor_partial_commit() {
                         "seed={seed} msg[{i}]: span ({s},{e}) 必须在源字节界内"
                     );
                     let slice = &bytes[s as usize..e as usize];
+                    // The adapter decodes invalid UTF-8 lossily, so judge the slice the same way.
                     assert!(
-                        std::str::from_utf8(slice).is_ok(),
-                        "seed={seed} msg[{i}]: span 切片必须是有效 UTF-8（它解析自该行）"
+                        serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(slice))
+                            .is_ok(),
+                        "seed={seed} msg[{i}]: span 切片必须是一条完整 JSON 记录（它解析自该行）"
                     );
                 }
             }
