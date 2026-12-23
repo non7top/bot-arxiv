@@ -7587,10 +7587,9 @@ fn relocation_rows(db: &str, moved: Option<(&Path, &Path)>) -> Vec<(String, Vec<
         let count = stmt.column_count();
         let source_columns: Vec<_> = stmt
             .column_names()
-            .iter()
             .enumerate()
             .filter_map(|(index, name)| {
-                matches!(*name, "source_path" | "source_key").then_some(index)
+                matches!(name, "source_path" | "source_key").then_some(index)
             })
             .collect();
         let mut rows = stmt

@@ -55,8 +55,7 @@ fn table_state(conn: &Connection, table: &str) -> TableState {
         .unwrap();
     let columns = statement
         .column_names()
-        .iter()
-        .map(|name| (*name).to_owned())
+        .map(|name| name.to_owned())
         .collect();
     let width = statement.column_count();
     let mut rows: Vec<Vec<SqlValue>> = statement
@@ -1768,7 +1767,11 @@ fn copy_wal_destination(
     let destination = fixture.destination(source);
     fs::create_dir_all(Path::new(&destination).parent().unwrap()).unwrap();
     writer
-        .backup(rusqlite::MAIN_DB, Path::new(&destination), None)
+        .backup(
+            rusqlite::MAIN_DB,
+            Path::new(&destination),
+            None::<fn(rusqlite::backup::Progress)>,
+        )
         .unwrap();
     let target = Connection::open(&destination).unwrap();
     target.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();

@@ -11106,21 +11106,29 @@ mod tests {
             .collect();
         store.commit_batch(&entries).unwrap();
         SEARCH_SQL.with(|sql| sql.borrow_mut().clear());
-        store.conn.borrow().trace_v2(
-            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
-            Some(|event| {
-                if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event
-                    && sql.contains("FROM session_fts JOIN")
-                {
-                    SEARCH_SQL.with(|queries| queries.borrow_mut().push(sql.to_owned()));
-                }
-            }),
-        );
+        store
+            .conn
+            .borrow_mut()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(|event: rusqlite::trace::TraceEvent<'_>| {
+                    if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event
+                        && sql.contains("FROM session_fts JOIN")
+                    {
+                        SEARCH_SQL.with(|queries| queries.borrow_mut().push(sql.to_owned()));
+                    }
+                }),
+            )
+            .unwrap();
         assert_eq!(store.query("needle", 1100).unwrap().len(), 1100);
         store
             .conn
-            .borrow()
-            .trace_v2(rusqlite::trace::TraceEventCodes::empty(), None);
+            .borrow_mut()
+            .trace_v2(
+                rusqlite::trace::TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
         let sql = SEARCH_SQL.with(|queries| queries.borrow()[0].clone());
         assert_eq!(
             sql.matches("json_each(").count(),
@@ -11809,16 +11817,21 @@ mod tests {
     pub(crate) fn counted_statements<R>(store: &SqliteStore, run: impl FnOnce() -> R) -> usize {
         TRACED_STATEMENTS.with(|cell| cell.set(0));
         {
-            let conn = store.conn.borrow();
+            let mut conn = store.conn.borrow_mut();
             conn.trace_v2(
                 rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
                 Some(count_user_statement),
-            );
+            )
+            .unwrap();
         }
         let result = run();
         {
-            let conn = store.conn.borrow();
-            conn.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None);
+            let mut conn = store.conn.borrow_mut();
+            conn.trace_v2(
+                rusqlite::trace::TraceEventCodes::empty(),
+                None::<fn(rusqlite::trace::TraceEvent<'_>)>,
+            )
+            .unwrap();
         }
         let _ = result;
         TRACED_STATEMENTS.with(|cell| cell.get())

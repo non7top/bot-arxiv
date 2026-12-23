@@ -1705,8 +1705,12 @@ impl SqliteStore {
                     |r| r.get(0),
                 )
                 .map_err(backend)?;
-            tx.backup(rusqlite::MAIN_DB, temporary.path(), None)
-                .map_err(backend)?;
+            tx.backup(
+                rusqlite::MAIN_DB,
+                temporary.path(),
+                None::<fn(rusqlite::backup::Progress)>,
+            )
+            .map_err(backend)?;
             let copied = Connection::open_with_flags(
                 temporary.path(),
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
