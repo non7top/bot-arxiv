@@ -487,10 +487,7 @@ impl SqliteStore {
                 |r| r.get(0),
             )
             .map_err(backend)?;
-        if relocated != 0 {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(relocated == 0)
     }
 
     /// Source paths in this batch whose persisted binding is a provable empty

@@ -131,16 +131,13 @@ fn run_resume(
 }
 
 fn same_path(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
     #[cfg(windows)]
     {
         a.eq_ignore_ascii_case(b)
     }
     #[cfg(not(windows))]
     {
-        false
+        a == b
     }
 }
 
