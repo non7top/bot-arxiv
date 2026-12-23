@@ -127,10 +127,11 @@ class WorkflowContractTests(unittest.TestCase):
                 text,
                 f"{path.name} must not use pull_request_target",
             )
-        # The token may be widened only for the tag-gated publish job.
+        # The token may be widened only for the tag-gated publish job and the
+        # release-please job that opens release PRs and tags.
         for path in workflow_files():
             widened = path.read_text(encoding="utf-8").count("contents: write")
-            expected = 1 if path.name == "release.yml" else 0
+            expected = 1 if path.name in ("release.yml", "release-please.yml") else 0
             self.assertEqual(
                 widened,
                 expected,

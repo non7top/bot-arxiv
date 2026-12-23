@@ -5,9 +5,11 @@ on:
     branches: [main]
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   release-please:
-    uses: non7top/gh-workflows/.github/workflows/release-please.yml@main
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: non7top/gh-workflows/.github/workflows/release-please.yml@0ddd21ae7997d2a755728ea30187bd4aba1b3c6b # main

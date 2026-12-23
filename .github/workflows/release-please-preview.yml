@@ -14,4 +14,4 @@ permissions:
 
 jobs:
   preview:
-    uses: non7top/gh-workflows/.github/workflows/release-please-preview.yml@main
+    uses: non7top/gh-workflows/.github/workflows/release-please-preview.yml@0ddd21ae7997d2a755728ea30187bd4aba1b3c6b # main
