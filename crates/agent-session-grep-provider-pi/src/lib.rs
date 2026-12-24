@@ -57,7 +57,7 @@ const LINEAGE_MIN_VERSION: u64 = 2;
 /// Public because the golden and property suites are separate crates: they must
 /// recognise the diagnostic without re-hardcoding its text, which is exactly how
 /// a pinned marker drifts away from the code that produces it.
-pub const PI_BRANCH_LINEAGE_DIAGNOSTIC_PREFIX: &str = "会话树血缘未建模";
+pub const PI_BRANCH_LINEAGE_DIAGNOSTIC_PREFIX: &str = "session tree lineage is not modelled";
 
 /// Pi coding agent adapter: parses session JSONL with `type`-discriminated records.
 pub struct PiAdapter;
@@ -401,27 +401,27 @@ impl ProviderAdapter for PiAdapter {
             report.session_observation.multi_session = true;
             report.session_observation.provider_session_id = MetadataResolution::Ambiguous;
             report.diagnostics.push(format!(
-                "文件包含 {} 个不同 id——单文件=单会话，全部消息归属首个会话 {}",
+                "the file contains {} different ids - one file = one session, all messages belong to the first session {}",
                 session_ids.len(),
                 session_ids[0]
             ));
         }
 
-        // 会话树血缘诊断：把"这是 v2/v3、分支结构未建模"变成可见事实，而不是
-        // 静默按线性解析。触发条件是两个独立的格式事实之一——头部声明的
-        // version >= 2，或任意记录携带非空 parentId——因为真实语料里两者都可能
-        // 单独出现（头部缺失的截断文件仍有 parentId；只有一条根记录的 v3 会话
-        // 一条 parentId 也没有）。
+        // Session-tree lineage diagnostic: makes "this is v2/v3, branch structure is not modelled" a visible fact
+        // instead of silently parsing linearly. It triggers on either of two independent format facts - the header
+        // declares version >= 2, or any record carries a non-empty parentId - because in real corpora each can
+        // appear alone (a truncated file without a header still has parentId; a v3 session with a single root
+        // record has no parentId at all).
         if lineage_records > 0 || declared_version.is_some_and(|v| v >= LINEAGE_MIN_VERSION) {
             let version = match declared_version {
                 Some(version) => version.to_string(),
-                None => "未声明（头部缺失或为 v1）".to_string(),
+                None => "not declared (header missing or v1)".to_string(),
             };
             report.diagnostics.push(format!(
-                "{PI_BRANCH_LINEAGE_DIAGNOSTIC_PREFIX}：格式 version={version}，\
-                 {lineage_records} 条记录带 parentId。全部消息按文件顺序逐条索引\
-                 （含被放弃分支，不丢正文），但不发出 parent 边——Pi 逐条 entry id \
-                 是仅文件内唯一的 32 位标记，提升为全局 native 消息身份会跨会话碰撞。"
+                "{PI_BRANCH_LINEAGE_DIAGNOSTIC_PREFIX}: format version={version}, \
+                 {lineage_records} record(s) carry parentId. Every message is indexed one by one in file order \
+                 (abandoned branches included, no text is dropped) but no parent edge is emitted - the Pi per-entry id \
+                 is a 32-bit marker unique only within one file, and promoting it to a global native message identity would collide across sessions."
             ));
         }
 
@@ -689,8 +689,8 @@ mod tests {
 
     #[test]
     fn parse_v3_branch_reports_lineage_once_and_keeps_every_branch() {
-        // 正向：v3 头部 + 两条同 parentId 的分支记录。全部消息（含被放弃分支）
-        // 必须都进索引，且恰好一条血缘诊断——分支结构不再静默丢失。
+        // Positive case: a v3 header + two branch records with the same parentId. Every message (abandoned
+        // branches included) must be indexed, with exactly one lineage diagnostic - branch structure is no longer silently lost.
         let adapter = PiAdapter::new();
         let fixture = r#"{"type":"session","version":3,"id":"s3","cwd":"/p"}
 {"type":"message","id":"aa000001","parentId":null,"message":{"role":"user","content":"root"}}
@@ -699,7 +699,10 @@ mod tests {
 "#;
         let mut sink = TextSink { texts: vec![] };
         let report = adapter.parse(fixture.as_bytes(), &mut sink).unwrap();
-        assert_eq!(report.committed, 3, "两条分支都必须索引，不得只留一条");
+        assert_eq!(
+            report.committed, 3,
+            "both branches must be indexed, not just one"
+        );
         assert_eq!(
             sink.texts,
             vec![
@@ -713,17 +716,17 @@ mod tests {
             .diagnostics
             .iter()
             .find(|d| d.starts_with(PI_BRANCH_LINEAGE_DIAGNOSTIC_PREFIX))
-            .expect("血缘诊断必须存在");
+            .expect("the lineage diagnostic must exist");
         assert!(
-            diagnostic.contains("version=3") && diagnostic.contains("2 条记录带 parentId"),
-            "诊断必须报出声明版本与血缘记录数，实际：{diagnostic}"
+            diagnostic.contains("version=3") && diagnostic.contains("2 record(s) carry parentId"),
+            "the diagnostic must report the declared version and the lineage record count, got: {diagnostic}"
         );
     }
 
     #[test]
     fn parse_reports_lineage_from_parent_id_even_without_a_version_header() {
-        // 截断/无头文件仍可能带 parentId：两个格式事实各自独立触发诊断，
-        // 否则丢头的 v3 源会退回"静默线性"。
+        // Truncated or header-less files can still carry parentId: the two format facts trigger the diagnostic
+        // independently, otherwise a v3 source that lost its header would fall back to "silently linear".
         let adapter = PiAdapter::new();
         let fixture = r#"{"type":"message","id":"aa000001","message":{"role":"user","content":"a"}}
 {"type":"message","id":"aa000002","parentId":"aa000001","message":{"role":"assistant","content":"b"}}
@@ -733,15 +736,15 @@ mod tests {
         assert_eq!(report.committed, 2);
         assert_eq!(lineage_diagnostics(&report), 1);
         assert!(
-            report.diagnostics[0].contains("未声明"),
-            "无 version 头时必须如实说明版本未声明，实际：{}",
+            report.diagnostics[0].contains("not declared"),
+            "without a version header the diagnostic must say the version is not declared, got: {}",
             report.diagnostics[0]
         );
     }
 
     #[test]
     fn parse_counts_lineage_on_non_conversational_records() {
-        // model_change / session_info 也是会话树节点：漏计会低报"这是一棵树"。
+        // model_change / session_info are session-tree nodes too: not counting them would under-report "this is a tree".
         let adapter = PiAdapter::new();
         let fixture = r#"{"type":"session","version":3,"id":"s3","cwd":"/p"}
 {"type":"model_change","id":"aa000001","parentId":null,"provider":"synthetic","modelId":"m"}
@@ -753,17 +756,17 @@ mod tests {
         assert_eq!(report.committed, 1);
         assert_eq!(lineage_diagnostics(&report), 1);
         assert!(
-            report.diagnostics[0].contains("2 条记录带 parentId"),
-            "非对话记录的 parentId 必须计入，实际：{}",
+            report.diagnostics[0].contains("2 record(s) carry parentId"),
+            "parentId on non-conversational records must be counted, got: {}",
             report.diagnostics[0]
         );
     }
 
     #[test]
     fn parse_v3_never_promotes_record_ids_to_native_identity() {
-        // 钉住"不建模"的具体含义：即便记录带 id/parentId，事件仍以空 native_id
-        // 与 None parent 上报。若将来改为发出边，本测试必须与 capability.rs 的
-        // `context` 列、composition root 的消息身份策略一起评审后再改。
+        // Pins what "not modelled" means: even when records carry id/parentId, events are still reported with an empty
+        // native_id and a None parent. If this ever changes to emit edges, this test must be reviewed together with the
+        // `context` column of capability.rs and the message identity policy of the composition root.
         let adapter = PiAdapter::new();
         let fixture = r#"{"type":"session","version":3,"id":"s3","cwd":"/p"}
 {"type":"message","id":"aa000001","parentId":null,"message":{"role":"user","content":"root"}}
@@ -804,8 +807,8 @@ mod tests {
 {"type":"message","id":"aa000002","parentId":"aa000001","message":{"role":"assistant","content":"child"}}
 "#;
         let result = adapter.probe(fixture.as_bytes()).unwrap();
-        // variant 与 confidence 不因 v3 判别而改变：pi/openclaw 的内容歧义仍由
-        // 规范根收口（go-no-go §6 row 13），probe 只多报事实。
+        // variant and confidence do not change because of v3 detection: pi/openclaw content ambiguity is still settled
+        // by the canonical roots (go-no-go section 6 row 13); probe only reports more facts.
         assert_eq!(result.variant_id, VARIANT_ID);
         assert_eq!(result.confidence, Confidence::Confirmed);
         assert!(
@@ -813,7 +816,7 @@ mod tests {
                 .matched_evidence
                 .iter()
                 .any(|e| e.contains("format version 3")),
-            "probe 必须报出声明的格式版本，实际：{:?}",
+            "probe must report the declared format version, got: {:?}",
             result.matched_evidence
         );
         assert!(
@@ -821,7 +824,7 @@ mod tests {
                 .matched_evidence
                 .iter()
                 .any(|e| e.contains("parentId lineage")),
-            "probe 必须报出血缘记录，实际：{:?}",
+            "probe must report the lineage records, got: {:?}",
             result.matched_evidence
         );
     }

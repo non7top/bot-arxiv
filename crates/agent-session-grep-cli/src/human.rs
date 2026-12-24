@@ -1,31 +1,31 @@
-//! Human 渲染器：把成功结果投影为人类可读文本行（无 envelope、无颜色）。
+//! Human renderer: projects a success result into human-readable text lines (no envelope, no colour).
 //!
-//! 见 `.trellis/tasks/07-26-human-robot-protocol/design.md` §2。
-//! search/list/get/show/context/status/providers 各有专属版式，sync 与 ingest 各有统计
-//! 版式，其余命令（index/index.rebuild/doctor/config.paths 及未知命令）共用
-//! 同一条排序 `key: value` 兜底路径。约束：无颜色、无新依赖；任何输入不
-//! panic——缺失或异常字段降级为 `?` 占位或空态措辞；每个返回元素都是单行
-//! 可打印文本，无尾随空行。
+//! See `.trellis/tasks/07-26-human-robot-protocol/design.md` section 2.
+//! search/list/get/show/context/status/providers each have a dedicated layout, sync and ingest have a
+//! statistics layout, and every other command (index/index.rebuild/doctor/config.paths and unknown ones)
+//! shares one sorted `key: value` fallback path. Constraints: no colour, no new dependencies; no input
+//! may panic - a missing or malformed field degrades to a `?` placeholder or empty-state wording; every
+//! returned element is a single line of printable text with no trailing blank line.
 
 use crate::protocol::{Outcome, Page};
 use serde_json::Value;
 
-/// `list` payload 预览的最大字符数（design §2）。
+/// Maximum characters of a `list` payload preview (design section 2).
 const LIST_PREVIEW_CHARS: usize = 60;
-/// `context` 消息正文预览的最大字符数（design §2）。
+/// Maximum characters of a `context` message text preview (design section 2).
 const CONTEXT_TEXT_CHARS: usize = 80;
-/// `search` 命中正文预览的最大字符数（10 角色体验测试缺陷修复：命中只有
-/// UUID+score 时新手无从判断哪条有用）。
+/// Maximum characters of a `search` hit text preview (fix from the 10-role usability test: with only
+/// UUID+score a newcomer cannot tell which hit is useful).
 const SNIPPET_PREVIEW_CHARS: usize = 120;
-/// `search` 命中预览在命中起点左侧保留的上下文字符数。Application 的 `text`
-/// 窗口默认 2000 字符、锚点约在 1/3 处，纯前缀预览仍会看不到命中。
+/// Context characters kept left of the hit start in a `search` hit preview. The application `text`
+/// window defaults to 2000 characters with the anchor near 1/3, so a plain prefix preview would still miss the hit.
 const SNIPPET_ANCHOR_LEFT_CONTEXT: usize = 40;
 
-/// 把成功结果渲染为人类可读行（无 envelope、无颜色）。
+/// Renders a success result as human-readable lines (no envelope, no colour).
 ///
-/// `data` 是 main.rs `render()` 为各命令构建的 JSON 形状（child 3 冻结）。
-/// `outcome` 仅在 `data` 缺失截断元数据时兜底标注 partial；截断与续页
-/// 提示以 `data.truncation` 与 `page` 为权威。
+/// `data` is the JSON shape that main.rs `render()` builds for each command (frozen in child 3).
+/// `outcome` only marks partial as a fallback when `data` lacks truncation metadata; `data.truncation`
+/// and `page` are authoritative for truncation and continuation hints.
 pub fn render_success(command: &str, outcome: Outcome, data: &Value, page: &Page) -> Vec<String> {
     match command {
         "search" => {
@@ -52,19 +52,19 @@ pub fn render_success(command: &str, outcome: Outcome, data: &Value, page: &Page
         "resume" => render_resume(data),
         "providers" => render_providers(data),
         "config.paths" => {
-            // config paths 报告的是"默认位置"，未用到就不会创建；新手照着找会扑空
-            // （10 角色体验测试缺陷）。加一句说明，结构本身保持稳定。
+            // `config paths` reports "default locations"; directories never used are never created, so a
+            // newcomer following them finds nothing (10-role usability test defect). Add one note, keep the structure stable.
             let mut lines = kv_lines(data);
-            lines.push("说明：以上是默认位置，未创建过的目录表示尚未使用，属正常。".into());
+            lines.push("Note: these are the default locations; a directory that was never created is simply unused, which is normal.".into());
             lines
         }
         _ => kv_lines(data),
     }
 }
 
-/// `providers`：每个 provider 用两行展示成熟度/路线目标及完整逐字段能力。
-/// `maturity_target: null`（deferred）与空 variant 都显示为破折号，不把未知目标
-/// 伪装为当前事实。
+/// `providers`: two lines per provider showing maturity/roadmap target and the full per-field capabilities.
+/// `maturity_target: null` (deferred) and an empty variant both show as a dash, so an unknown target
+/// is never disguised as a current fact.
 fn render_providers(data: &Value) -> Vec<String> {
     let providers = data
         .get("providers")
@@ -110,9 +110,9 @@ fn render_providers(data: &Value) -> Vec<String> {
     lines
 }
 
-/// `resume`：dry-run 预览把要执行的命令摊开给人看——可恢复性、完整命令、
-/// 原工作目录、权限模式，以及是否已执行。不可恢复时给出原因与措辞，
-/// 不打印空命令行。
+/// `resume`: the dry-run preview spells out the command that would run - resumability, the full command,
+/// the original working directory, the permission mode, and whether it was executed. When not
+/// resumable it gives the reason and wording, and never prints an empty command line.
 fn render_resume(data: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     let session = data
@@ -136,29 +136,31 @@ fn render_resume(data: &Value) -> Vec<String> {
             .get("unavailable_reason")
             .and_then(Value::as_str)
             .map(sanitize)
-            .unwrap_or_else(|| "未记录原因".into());
-        lines.push(format!("不可恢复：{reason}"));
-        lines.push("说明：历史仍可检索，只是无法原地恢复。".into());
+            .unwrap_or_else(|| "no reason recorded".into());
+        lines.push(format!("Cannot resume: {reason}"));
+        lines.push(
+            "Note: the history is still searchable; it just cannot be resumed in place.".into(),
+        );
         return lines;
     }
 
-    // `available: true` 但 command 为 null 只有一个来因：预览串里的 token
-    // （transcript 提供的工作目录或会话 id）含 shell 元字符，无法在任一常见
-    // shell 下安全展示，resume.rs 的 `format_command` 因此 fail-closed。如实
-    // 说明，不要渲染成一个看不懂的 "?"。
+    // `available: true` with a null command has exactly one cause: a token in the preview string
+    // (the transcript-supplied working directory or session id) contains shell metacharacters and
+    // cannot be shown safely under any common shell, so `format_command` in resume.rs fails closed.
+    // Say so honestly instead of rendering an unreadable "?".
     let command = data
         .get("command")
         .and_then(Value::as_str)
         .map(sanitize)
         .unwrap_or_else(|| {
-            "—（无法安全展示：工作目录或会话 id 含 shell 元字符；请手动 cd 后再执行 provider 命令）"
+            "— (cannot be shown safely: the working directory or session id contains shell metacharacters; cd there manually and run the provider command yourself)"
                 .into()
         });
-    lines.push(format!("命令：{command}"));
+    lines.push(format!("Command: {command}"));
     if let Some(dir) = data.get("working_directory").and_then(Value::as_str) {
-        lines.push(format!("工作目录：{}", sanitize(dir)));
+        lines.push(format!("Working directory: {}", sanitize(dir)));
     }
-    // 权限模式恒如实标注：未核验时明示"未核验"，绝不静默省略（audit P1-2）。
+    // The permission mode is always reported faithfully: when unverified it says "unverified" and is never silently omitted (audit P1-2).
     let permission_mode = data
         .get("permission_mode")
         .and_then(Value::as_str)
@@ -168,31 +170,31 @@ fn render_resume(data: &Value) -> Vec<String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     match permission_mode {
-        Some(mode) => lines.push(format!("权限模式：{}", mode)),
-        None if permission_verified => lines.push("权限模式：默认（无 yolo/full-auto）".into()),
-        None => lines.push("权限模式：未核验（默认不带，不自动加 yolo/full-auto）".into()),
+        Some(mode) => lines.push(format!("Permission mode: {}", mode)),
+        None if permission_verified => lines.push("Permission mode: default (no yolo/full-auto)".into()),
+        None => lines.push("Permission mode: unverified (none by default; yolo/full-auto is never added automatically)".into()),
     }
     let executed = data
         .get("executed")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if executed {
-        lines.push("已执行：provider 进程已启动并退出。".into());
+        lines.push("Executed: the provider process was started and has exited.".into());
     } else if data
         .get("first_run_preview")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        lines.push("首次使用：已强制预览未执行（--yes 已被忽略）。再次运行 resume --yes 确认后才会真正执行。".into());
+        lines.push("First use: preview was forced and nothing was run (--yes was ignored). Run resume --yes again to confirm and actually execute.".into());
     } else {
-        lines.push("dry-run：未执行。加 --yes 实际恢复。".into());
+        lines.push("dry-run: nothing was run. Add --yes to actually resume.".into());
     }
     lines
 }
 
-/// `handoff`：把 handoff pack 投影为可读分栏——pack 元信息、matched
-/// sessions、原文证据（evidence）、推断（inference）与预算/截断状态。
-/// 任何字段缺失都降级为 `?` 或空态措辞（与其余渲染器同一约束）。
+/// `handoff`: projects the handoff pack into readable sections - pack metadata, matched
+/// sessions, original-text evidence, inference, and budget/truncation state.
+/// Any missing field degrades to `?` or empty-state wording (same constraint as the other renderers).
 fn render_handoff(data: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     let pack_id = data
@@ -308,9 +310,9 @@ fn render_handoff(data: &Value) -> Vec<String> {
     lines
 }
 
-/// `search`：头行 `N hit(s) (generation G)` + 每命中 `  <rank>. <id>  score <s>`，
-/// 若命中有正文预览（human 渲染前由 CLI 附加）则追加一行缩进的片段；
-/// 零命中给措辞 `no hits` 并提示换词。
+/// `search`: header `N hit(s) (generation G)` plus one `  <rank>. <id>  score <s>` line per hit;
+/// when a hit has a text preview (attached by the CLI before human rendering) an indented snippet line follows;
+/// zero hits give the wording `no hits` and a hint to change the keywords.
 fn render_search(data: &Value) -> Vec<String> {
     if let Some(rows) = data.get("session_resume_rows").and_then(Value::as_array)
         && !rows.is_empty()
@@ -355,7 +357,7 @@ fn render_search(data: &Value) -> Vec<String> {
     if hits.is_empty() {
         return vec![
             "no hits".into(),
-            "提示：试试更短或更少的关键词（如只搜一个词）。".into(),
+            "Tip: try shorter or fewer keywords (for example a single word).".into(),
         ];
     }
     let mut lines = vec![format!(
@@ -375,12 +377,13 @@ fn render_search(data: &Value) -> Vec<String> {
             .map(|score| format!("{score:.2}"))
             .unwrap_or_else(|| "?".into());
         lines.push(format!("  {}. {id}  score {score}", index + 1));
-        // 正文预览：命中是否有用一瞥即知。取不到 preview 的命中不补行。
-        // ADR-0008 后摘要统一由命中对象的 `text` 字段承载（application 装配，
-        // 按 max_snippet_chars 构建命中窗口）；`snippet` 是旧字段名，为兼容旧
-        // 形状仍作为回退读取。两者都不存在则省略该行。窗口可能远长于预览上限
-        // （默认 2000 字符、锚点约 1/3 处），因此按 why_matched 字面词元把预览
-        // 挪到最早命中上（无词元/未命中/正文更短时保持既有前缀行为）。
+        // Text preview: tell at a glance whether a hit is useful; hits without a preview get no extra line.
+        // Since ADR-0008 the snippet is carried by the hit's `text` field (assembled by the application
+        // window built from max_snippet_chars); `snippet` is the legacy field name and is still read as a
+        // fallback for the old shape. With neither, the line is omitted. The window can be much longer than
+        // the preview limit (default 2000 characters, anchor near 1/3), so the preview is moved onto the
+        // earliest hit using the literal terms of why_matched (with no terms, no hit, or shorter text the
+        // existing prefix behaviour is kept).
         if let Some(text) = hit
             .get("snippet")
             .or_else(|| hit.get("text"))
@@ -402,14 +405,15 @@ fn render_search(data: &Value) -> Vec<String> {
     lines
 }
 
-/// 冻结的五列会话表之后的"下一步"提示。
+/// The "next step" hint after the frozen five-column session table.
 ///
-/// 表里的 `Session ID` 是 **provider 原生** id（resume 要用的那个），任何
-/// `context`/`show`/`get-message` 都不接受它——`context <原生 id>` 直接 exit 2
-/// `not a valid session id`。而 `--help` 承诺的数据流是
-/// `search → show <msg_id> → context <ses_id>`：human 模式若只出表格，这条路
-/// 就断在第一步。故在表后补一行可直接复制的 wire-id 命令（取最相关命中，
-/// 与表格的相关度排序同源）。缺 wire id 的响应不补提示，不臆造 id。
+/// `Session ID` in the table is the **provider-native** id (the one resume needs); none of
+/// `context`/`show`/`get-message` accept it - `context <native id>` exits 2 with
+/// `not a valid session id`. Yet the data flow promised by `--help` is
+/// `search -> show <msg_id> -> context <ses_id>`: in human mode a table alone would break that
+/// path at the first step. So after the table we add copy-pasteable wire-id commands (taken from
+/// the most relevant hit, the same source as the table's relevance order). A response without wire ids
+/// gets no hint and no invented id.
 fn next_step_hint(data: &Value) -> Vec<String> {
     let Some(top) = data
         .get("hits")
@@ -422,7 +426,7 @@ fn next_step_hint(data: &Value) -> Vec<String> {
     let message = top.get("id").and_then(Value::as_str).map(sanitize);
     let mut lines = Vec::new();
     if session.is_some() || message.is_some() {
-        lines.push("下一步（表中 Session ID 供 resume 用；展开正文请用下面的 wire id）：".into());
+        lines.push("Next steps (the Session ID in the table is for resume; use the wire ids below to expand the text):".into());
     }
     if let Some(session) = session {
         lines.push(format!("  context {session}"));
@@ -433,9 +437,9 @@ fn next_step_hint(data: &Value) -> Vec<String> {
     lines
 }
 
-/// `list`：头行 `N entrie(s) (generation G)` + 每条 `  <id>  <payload 预览>`；
-/// 携带派生标题（#6）的会话条目改为 `  <id>  <title>`；零条目给措辞
-/// `catalog is empty`。
+/// `list`: header `N entries (generation G)` plus one `  <id>  <payload preview>` line per entry;
+/// session entries that carry a derived title (#6) use `  <id>  <title>` instead; zero entries give
+/// the wording `catalog is empty`.
 fn render_list(data: &Value) -> Vec<String> {
     let entries = data
         .get("entries")
@@ -456,8 +460,8 @@ fn render_list(data: &Value) -> Vec<String> {
             .and_then(Value::as_str)
             .map(sanitize)
             .unwrap_or_else(|| "?".into());
-        // 派生标题（#6，schema v13）：有标题的会话条目直接展示标题（比原始
-        // payload 预览更适合人读）；无标题键保持既有 payload 预览行不变。
+        // Derived title (#6, schema v13): session entries with a title show it directly (easier to read
+        // than a raw payload preview); entries without a title key keep the existing payload preview line.
         if let Some(title) = entry.get("title").and_then(Value::as_str).map(sanitize) {
             lines.push(format!("  {id}  {title}"));
             continue;
@@ -472,8 +476,8 @@ fn render_list(data: &Value) -> Vec<String> {
     lines
 }
 
-/// `get`：payload 字符串原样逐行输出（尾部空白行剔除，保证无尾随空行）；
-/// null 或缺失 → `not found`。
+/// `get`: the payload string is printed line by line as-is (trailing blank lines are dropped so there is
+/// no trailing empty line); null or missing -> `not found`.
 fn render_get(data: &Value) -> Vec<String> {
     match data.get("payload") {
         None | Some(Value::Null) => vec!["not found".into()],
@@ -488,11 +492,12 @@ fn render_get(data: &Value) -> Vec<String> {
     }
 }
 
-/// `show`：消息实体（payload 带 `role`/`text`）只展示新手关心的字段
-/// （role/text/timestamp/session），内部结构（span/placement/fingerprint）留给
-/// json 模式——新手看到整墙内部字段无从下手（10 角色体验测试缺陷）；会话/文档
-/// 等容器实体没有这些字段，退回按顶层字段展开的通用 `key: value` 版式：不套
-/// 消息投影、不补 `?`、不编造 `context` 提示。null 或缺失 → `not found`。
+/// `show`: a message entity (payload with `role`/`text`) shows only the fields a newcomer cares about
+/// (role/text/timestamp/session); internal structure (span/placement/fingerprint) is left to json mode -
+/// newcomers faced with a wall of internal fields do not know where to start (10-role usability test
+/// defect). Container entities such as sessions/documents lack those fields and fall back to the generic
+/// top-level `key: value` layout: no message projection, no `?` filler, no invented `context` hint.
+/// null or missing -> `not found`.
 fn render_show(data: &Value) -> Vec<String> {
     match data.get("entity") {
         None | Some(Value::Null) => vec!["not found".into()],
@@ -519,9 +524,11 @@ fn render_show(data: &Value) -> Vec<String> {
                 format!("session: {}", session.as_deref().unwrap_or("?")),
                 format!("text: {text}"),
             ];
-            // 会话引用未知时 `context <session>` 提示无从执行，不渲染。
+            // When the session reference is unknown the `context <session>` hint cannot be run, so it is not rendered.
             if session.is_some() {
-                lines.push("用 context <session> 展开这个会话的完整上下文。".into());
+                lines.push(
+                    "Use context <session> to expand the full context of this session.".into(),
+                );
             }
             lines
         }
@@ -529,14 +536,14 @@ fn render_show(data: &Value) -> Vec<String> {
     }
 }
 
-/// 消息实体判定：消息 payload 恒带 `role`（非 JSON 的兜底形状为
-/// `role`/`text`）；会话/文档容器 payload 没有这两个字段。
+/// Message entity test: a message payload always carries `role` (the non-JSON fallback shape is
+/// `role`/`text`); session/document container payloads have neither field.
 fn is_message_entity(entity: &Value) -> bool {
     entity.get("role").is_some() || entity.get("text").is_some()
 }
 
-/// `context`：会话头行 + 编号消息（role/text 取自各消息 payload，缺失 → `?`）
-/// + 证据计数行 `evidence: N span(s)`。
+/// `context`: session header line + numbered messages (role/text come from each message payload, missing -> `?`)
+/// + evidence count line `evidence: N span(s)`.
 fn render_context(data: &Value) -> Vec<String> {
     let session_id = data
         .get("session_id")
@@ -564,9 +571,9 @@ fn render_context(data: &Value) -> Vec<String> {
             .and_then(Value::as_str)
             .map(sanitize)
             .unwrap_or_else(|| "?".into());
-        // 截断时给出真实消息 wire id，`show <id>` 提示可直接复制执行
-        // （10 角色体验测试缺陷：context 静默截断到 80 字符无标记，且提示里
-        // `<id>` 只是占位符）。
+        // When truncated, give the real message wire id so the `show <id>` hint can be copied and run
+        // (10-role usability test defect: context silently truncated to 80 characters with no marker,
+        // and the `<id>` in the hint was only a placeholder).
         let wire_id = message
             .get("message_id")
             .or_else(|| message.get("id"))
@@ -580,9 +587,9 @@ fn render_context(data: &Value) -> Vec<String> {
                     let truncated = preview(text, CONTEXT_TEXT_CHARS);
                     match &wire_id {
                         Some(wire_id) => {
-                            format!("{truncated}…(已截断,用 show {wire_id} 看全文)")
+                            format!("{truncated}…(truncated; use show {wire_id} for the full text)")
                         }
-                        None => format!("{truncated}…(已截断)"),
+                        None => format!("{truncated}…(truncated)"),
                     }
                 } else {
                     preview(text, CONTEXT_TEXT_CHARS)
@@ -598,9 +605,9 @@ fn render_context(data: &Value) -> Vec<String> {
     lines
 }
 
-/// `status`：`entities: N` + `generation: G` 两行；usage 投影存在时追加一行
-/// 用量汇总（覆盖标记：无 usage 行 = 库中没有任何 provider 用量事实）；
-/// repos 键存在时追加仓库聚合（空列表 = 无 repo 身份记录，未知 ≠ 零）。
+/// `status`: two lines `entities: N` + `generation: G`; when the usage projection exists a usage
+/// summary line is appended (coverage marker: no usage line = the store has no provider usage facts at all);
+/// when the repos key exists the repository aggregate is appended (empty list = no repo identity recorded, unknown != zero).
 fn render_status(data: &Value) -> Vec<String> {
     let mut lines = vec![
         format!("entities: {}", number_text(data, "catalog_count")),
@@ -609,11 +616,11 @@ fn render_status(data: &Value) -> Vec<String> {
     if let Some(usage) = data.get("usage") {
         let sessions = usage.get("sessions").and_then(Value::as_u64).unwrap_or(0);
         if sessions == 0 {
-            lines.push("usage: 无 provider 用量记录（0 个会话携带 usage 事实）".into());
+            lines.push("usage: no provider usage records (0 sessions carry usage facts)".into());
         } else {
             let sum = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
             lines.push(format!(
-                "usage: {} 个会话 input {} output {} cache_read {}（derived {} 事件）",
+                "usage: {} session(s) input {} output {} cache_read {} (derived {} event(s))",
                 sessions,
                 sum("input_tokens"),
                 sum("output_tokens"),
@@ -624,45 +631,59 @@ fn render_status(data: &Value) -> Vec<String> {
     }
     if let Some(repos) = data.get("repos").and_then(Value::as_array) {
         if repos.is_empty() {
-            lines.push("repos: 无仓库身份记录（0 个会话派生 repo slug）".into());
+            lines.push(
+                "repos: no repository identity records (0 sessions derived a repo slug)".into(),
+            );
         } else {
-            lines.push(format!("repos: {} 个仓库", repos.len()));
+            lines.push(format!("repos: {} repo(s)", repos.len()));
             for repo in repos {
                 let slug = repo.get("repo_slug").and_then(Value::as_str).unwrap_or("");
                 let sessions = repo.get("sessions").and_then(Value::as_u64).unwrap_or(0);
-                lines.push(format!("  {slug}  {sessions} 个会话"));
+                lines.push(format!("  {slug}  {sessions} session(s)"));
             }
         }
     }
     lines
 }
 
-/// `sync`/`ingest`：字段统计 + 一句人话总结。unchanged 是消息条数而非文件数，
-/// 新手会把 882 读成文件数而困惑（10 角色体验测试缺陷）；这里显式标注单位，
-/// 并给出"新增/无变化"的结论行。
+/// `sync`/`ingest`: field statistics + a plain-language summary. unchanged is a message count, not a file
+/// count, and newcomers read 882 as a file count and get confused (10-role usability test defect); the unit is
+/// labelled explicitly here, and a conclusion line says "added" or "unchanged".
 fn render_sync(data: &Value) -> Vec<String> {
     let num = |key: &str| number_text(data, key);
     let mut lines = vec![
-        format!("sources: {}（本次扫描的源文件数）", num("sources")),
-        format!("emitted: {}（本次新解析的消息条数）", num("emitted")),
         format!(
-            "unchanged: {}（未变化的已有消息条数，不是文件数）",
+            "sources: {} (source files scanned in this run)",
+            num("sources")
+        ),
+        format!(
+            "emitted: {} (messages newly parsed in this run)",
+            num("emitted")
+        ),
+        format!(
+            "unchanged: {} (existing messages that did not change; a message count, not a file count)",
             num("unchanged")
         ),
-        format!("skipped: {}（因格式无法入库的消息条数）", num("skipped")),
-        format!("generation: {}（当前入库代次）", num("generation")),
+        format!(
+            "skipped: {} (messages that could not be stored because of their format)",
+            num("skipped")
+        ),
+        format!(
+            "generation: {} (current ingest generation)",
+            num("generation")
+        ),
     ];
     let unchanged = data.get("unchanged").and_then(Value::as_u64);
     let emitted = data.get("emitted").and_then(Value::as_u64);
-    // retained/deferred 只在非零时出现：两者都表示"这个源本次故意没入库"，
-    // 沉默会让用户以为自己的会话丢了。零值不占版面。
+    // retained/deferred appear only when non-zero: both mean "this source was deliberately not ingested this run",
+    // and silence would make users think their sessions were lost. Zero values take no space.
     if let Some(retained) = data
         .get("retained")
         .and_then(Value::as_u64)
         .filter(|n| *n > 0)
     {
         lines.push(format!(
-            "retained: {retained}（源文件尾部被截断，正在被写入；保留上次索引，未重新入库）"
+            "retained: {retained} (the source tail was cut off, probably still being written; the previous index is kept and nothing was re-ingested)"
         ));
     }
     if let Some(deferred) = data
@@ -671,27 +692,29 @@ fn render_sync(data: &Value) -> Vec<String> {
         .filter(|n| *n > 0)
     {
         lines.push(format!(
-            "deferred: {deferred}（源文件在读取期间发生变化，本次跳过；已有索引不变，写完后再 sync）"
+            "deferred: {deferred} (the source changed while being read and was skipped this run; the existing index is unchanged, sync again once writing is finished)"
         ));
     }
-    // sources == 0（`sync --discover` 零发现）时不能说"源文件未变化"：本次没有
-    // 任何源被扫描；"需要显式指定源"的指引由 warnings 行给出，结论行保持沉默。
+    // With sources == 0 (`sync --discover` found nothing) we cannot say "source files unchanged": no source was
+    // scanned this run; the "name the sources explicitly" guidance comes from the warnings line, and the summary stays silent.
     if data.get("sources").and_then(Value::as_u64) != Some(0) {
         match (emitted, unchanged) {
-            (Some(0), Some(_)) => lines.push("总结：没有新增消息（源文件未变化）。".into()),
-            (Some(e), Some(_)) => lines.push(format!("总结：新增 {e} 条消息。")),
+            (Some(0), Some(_)) => {
+                lines.push("Summary: no new messages (the source files did not change).".into())
+            }
+            (Some(e), Some(_)) => lines.push(format!("Summary: {e} new message(s).")),
             _ => {}
         }
     }
     lines
 }
 
-/// `ingest`：单文件入库的专属版式。ingest 只解析一个文件，`sources` 恒为 1；
-/// 不复用 sync 的统计版式——ingest 响应里没有 `sources` 字段，旧实现会渲染
-/// 出 `sources: ?`。只渲染响应实际携带的字段（variant/source_fp/committed/
-/// diagnostics），缺失的字段不补 `?` 也不显示。
+/// `ingest`: dedicated layout for single-file ingest. ingest parses exactly one file, so `sources` is always 1;
+/// the sync statistics layout is not reused - an ingest response has no `sources` field, and the old
+/// implementation rendered `sources: ?`. Only fields the response actually carries are rendered
+/// (variant/source_fp/committed/diagnostics); missing fields get neither `?` nor a line.
 fn render_ingest(data: &Value) -> Vec<String> {
-    let mut lines = vec!["sources: 1（本次扫描的源文件数）".into()];
+    let mut lines = vec!["sources: 1 (source files scanned in this run)".into()];
     if let Some(variant) = data.get("variant").and_then(Value::as_str) {
         lines.push(format!("variant: {}", sanitize(variant)));
     }
@@ -699,23 +722,25 @@ fn render_ingest(data: &Value) -> Vec<String> {
         lines.push(format!("source_fp: {}", sanitize(source_fp)));
     }
     if let Some(committed) = data.get("committed").and_then(Value::as_u64) {
-        lines.push(format!("committed: {committed}（本次新入库的消息条数）"));
+        lines.push(format!(
+            "committed: {committed} (messages newly stored in this run)"
+        ));
     }
     if let Some(diagnostics) = data.get("diagnostics").and_then(Value::as_u64) {
-        lines.push(format!("diagnostics: {diagnostics}（解析诊断条数）"));
+        lines.push(format!("diagnostics: {diagnostics} (parse diagnostics)"));
     }
-    // 与 sync 一致给结论行；ingest 的"新增"以 committed（实际入库数）为准：
-    // 重复 ingest 未变化的文件时 committed 为 0。
+    // Same summary line as sync; for ingest "new" is judged by committed (messages actually stored):
+    // re-ingesting an unchanged file gives committed 0.
     match data.get("committed").and_then(Value::as_u64) {
-        Some(0) => lines.push("总结：没有新增消息（源文件未变化）。".into()),
-        Some(count) => lines.push(format!("总结：新增 {count} 条消息。")),
+        Some(0) => lines.push("Summary: no new messages (the source files did not change).".into()),
+        Some(count) => lines.push(format!("Summary: {count} new message(s).")),
         None => {}
     }
     lines
 }
 
-/// 截断与续页提示行。`data.truncation` 为权威；元数据缺失但 outcome 已声明
-/// partial 时仍以 `?` 占位暴露截断事实。续页行要求 has_more 且携带令牌。
+/// Truncation and continuation hint lines. `data.truncation` is authoritative; when the metadata is missing
+/// but the outcome already says partial, a `?` placeholder still exposes the truncation. The continuation line needs has_more and a token.
 fn push_footer(lines: &mut Vec<String>, outcome: Outcome, data: &Value, page: &Page) {
     let truncation = data.get("truncation");
     let truncated = truncation
@@ -732,17 +757,17 @@ fn push_footer(lines: &mut Vec<String>, outcome: Outcome, data: &Value, page: &P
         lines.push("truncated: ?".into());
     }
     if let Some(token) = page.next_cursor.as_deref().filter(|_| page.has_more) {
-        // 新手会把超长 cursor 误判为报错或结果只有一页（10 角色体验测试缺陷）。
-        // 明确告知"还有结果"并给出可直接复制的完整命令。
+        // Newcomers mistake a very long cursor for an error or for a one-page result (10-role usability
+        // test defect). Say explicitly that there are more results and give a full copy-pasteable command.
         lines.push(
-            "还有更多结果：复制下面这行追加 --cursor 即可翻页（cursor 约 15 分钟有效）".into(),
+            "More results: copy the line below to add --cursor and fetch the next page (the cursor is valid for about 15 minutes)".into(),
         );
         lines.push(format!("  --cursor {token}"));
     }
 }
 
-/// 兜底路径：对象展开为按 key 排序的 `key: value` 行（嵌套值紧凑 JSON）；
-/// 非对象输入降级为单行内联值。所有无专属版式的命令共用此函数。
+/// Fallback path: an object expands into `key: value` lines sorted by key (nested values as compact JSON);
+/// non-object input degrades to a single inline value line. Every command without a dedicated layout shares this function.
 fn kv_lines(data: &Value) -> Vec<String> {
     match data.as_object() {
         Some(map) => {
@@ -757,8 +782,8 @@ fn kv_lines(data: &Value) -> Vec<String> {
     }
 }
 
-/// 值的单行内联展示：字符串裸出（压成单行），其余值一律紧凑 JSON
-/// （serde_json 会转义控制字符，天然单行）。
+/// Single-line inline display of a value: strings come out bare (squeezed to one line), every other value
+/// is compact JSON (serde_json escapes control characters, so it is naturally one line).
 fn value_inline(value: &Value) -> String {
     match value {
         Value::String(text) => sanitize(text),
@@ -766,7 +791,7 @@ fn value_inline(value: &Value) -> String {
     }
 }
 
-/// 数字字段的展示文本；缺失或非数字降级为 `?`。
+/// Display text of a numeric field; missing or non-numeric degrades to `?`.
 fn number_text(data: &Value, key: &str) -> String {
     match data.get(key) {
         Some(Value::Number(number)) => number.to_string(),
@@ -774,7 +799,7 @@ fn number_text(data: &Value, key: &str) -> String {
     }
 }
 
-/// 单行化预览：控制字符替换为空格，超出 `max` 字符即截断（字符边界安全）。
+/// Single-line preview: control characters become spaces, truncated beyond `max` characters (char-boundary safe).
 fn preview(text: &str, max: usize) -> String {
     text.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -782,16 +807,17 @@ fn preview(text: &str, max: usize) -> String {
         .collect()
 }
 
-/// 命中摘要（Application 装配的 `text` 窗口）可能远长于 `SNIPPET_PREVIEW_CHARS`：
-/// 直接取前缀会把命中切掉（窗口按 2 右 : 1 左 居中，锚点约在 1/3 处）。这里按
-/// `why_matched` 的字面词元找到 `text` 内最早命中，把 ≤ `max` 字符的预览窗口挪到
-/// 命中上：命中起点左侧约 [`SNIPPET_ANCHOR_LEFT_CONTEXT`] 个字符，词元长于 `max`
-/// 时右移到能容纳词元结尾为止；无词元、无命中或 `text` 不超 `max` 时保持
-/// [`preview`] 的既有前缀语义。控制字符单行化规则与 [`preview`] 相同。
+/// A hit snippet (the application-assembled `text` window) can be much longer than `SNIPPET_PREVIEW_CHARS`:
+/// taking a plain prefix would cut the hit off (the window is centred 2 right : 1 left, anchor near 1/3). Here the
+/// literal terms of `why_matched` locate the earliest hit inside `text` and move a preview window of at most `max`
+/// characters onto it: about [`SNIPPET_ANCHOR_LEFT_CONTEXT`] characters left of the hit start, shifted right until
+/// the term end fits when the term is longer than `max`; with no terms, no hit, or `text` not longer than `max`
+/// the existing [`preview`] prefix semantics are kept. Control characters are flattened to single lines exactly
+/// as in [`preview`].
 ///
-/// 词元来自 Application 的 `why_matched`（字面证据，无正则/FTS 语法），命中判定
-/// 与 Application 的窗口锚点同一规则：逐字符小写展开并回映到原字符边界（如
-/// `İ`），绝不按展开串偏移切片。
+/// Terms come from the application's `why_matched` (literal evidence, no regex/FTS syntax); hit detection follows
+/// the same rule as the application window anchor: per-character lowercase expansion mapped back to the original
+/// character boundary (for example `İ`), never slicing by an offset into the expanded string.
 fn anchored_preview(text: &str, why_matched: Option<&[Value]>, max: usize) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= max {
@@ -815,9 +841,9 @@ fn anchored_preview(text: &str, why_matched: Option<&[Value]>, max: usize) -> St
         .collect()
 }
 
-/// `why_matched` 词元在 `text` 原字符上的最早命中（半开区间）：起点最小，平局
-/// 按词元顺序。与 Application 命中窗口的锚点同一规则（逐字符小写展开并回映到
-/// 原字符边界）。
+/// Earliest hit of the `why_matched` terms over the original characters of `text` (half-open range): smallest start,
+/// ties broken by term order. Same rule as the application hit-window anchor (per-character lowercase
+/// expansion mapped back to the original character boundary).
 fn earliest_term_span(chars: &[char], terms: &[&str]) -> Option<(usize, usize)> {
     let mut lower = Vec::new();
     let mut origins = Vec::new();
@@ -849,13 +875,13 @@ fn earliest_term_span(chars: &[char], terms: &[&str]) -> Option<(usize, usize)> 
     best.map(|(start, _, end)| (start, end))
 }
 
-/// 仅单行化、不截断。
+/// Flatten to a single line only, no truncation.
 fn sanitize(text: &str) -> String {
     preview(text, usize::MAX)
 }
 
-/// Session Resume 表格的一行（human 渲染专用；值由 main.rs 装配，`date_ymd`
-/// 已格式化为本地 `YYYY-MM-DD`）。
+/// One row of the Session Resume table (human rendering only; values are assembled by main.rs and `date_ymd`
+/// is already formatted as local `YYYY-MM-DD`).
 pub struct SessionResumeTableRow {
     pub date_ymd: String,
     pub provider: String,
@@ -864,19 +890,19 @@ pub struct SessionResumeTableRow {
     pub session_id: String,
 }
 
-/// 表格目标总宽：日期/Provider/Session ID 按内容占满后，标题与工作目录在
-/// 剩余预算内按 35%/65% 分配；预算不足时保留最小列宽，整体超宽交给终端换行。
+/// Total target table width: after date/Provider/Session ID take their content width, title and working directory
+/// share the remaining budget 35%/65%; when the budget is short the minimum column widths are kept and overflow is left to the terminal to wrap.
 const TABLE_TARGET_COLS: usize = 100;
-/// 标题列最小显示宽度。
+/// Minimum display width of the title column.
 const TITLE_MIN_COLS: usize = 12;
-/// 工作目录列最小显示宽度。
+/// Minimum display width of the working-directory column.
 const CWD_MIN_COLS: usize = 16;
-/// 列间隔 ` | ` 的显示宽度。
+/// Display width of the ` | ` column gap.
 const COL_GAP_COLS: usize = 3;
-/// 缺失值占位符。
+/// Placeholder for a missing value.
 const MISSING: &str = "—";
 
-/// 清洗后的单行单元格（缺失值已统一替换为 `—`）。
+/// A sanitized single-line cell (missing values already replaced by `—`).
 struct PreparedResumeRow {
     date: String,
     provider: String,
@@ -885,19 +911,20 @@ struct PreparedResumeRow {
     session_id: String,
 }
 
-/// 渲染一组会话 Resume 元数据为横向表格（ADR-0009）：
-/// `日期 | Provider | 会话标题 | 工作目录 | Session ID`。
+/// Renders a set of session Resume metadata as a horizontal table (ADR-0009):
+/// `Date | Provider | Title | Working dir | Session ID`.
 ///
-/// - Provider 与 Session ID 永不截断；标题超长尾部省略（`…`）、工作目录超长
-///   中间折叠（如 `C:/…/agent-session-grep`）；缺失值统一渲染 `—`；
-///   newline/tab 清洗为空格；CJK 按显示宽度 2 对齐。
-/// - 宽度不足时不切换纵向版式：行保持完整、字段值不截断，超宽由终端换行。
+/// - Provider and Session ID are never truncated; an over-long title is cut at the tail (`…`), an over-long
+///   working directory is folded in the middle (for example `C:/…/agent-session-grep`); missing values
+///   all render as `—`; newline/tab are sanitized to spaces; CJK is aligned at display width 2.
+/// - When the width is short it does not switch to a vertical layout: rows stay whole, field values are not
+///   truncated, and overflow is left to the terminal to wrap.
 pub fn render_session_resume_table(rows: &[SessionResumeTableRow]) -> String {
     if rows.is_empty() {
         return String::new();
     }
     let cells: Vec<PreparedResumeRow> = rows.iter().map(prepare_resume_row).collect();
-    let date_width = display_width("日期")
+    let date_width = display_width("Date")
         .max(10)
         .max(widest(&cells, |cell| &cell.date));
     let provider_width = display_width("Provider").max(widest(&cells, |cell| &cell.provider));
@@ -909,10 +936,10 @@ pub fn render_session_resume_table(rows: &[SessionResumeTableRow]) -> String {
 
     let mut lines = vec![format!(
         "{} | {} | {} | {} | Session ID",
-        pad_to_width("日期", date_width),
+        pad_to_width("Date", date_width),
         pad_to_width("Provider", provider_width),
-        pad_to_width("会话标题", title_width),
-        pad_to_width("工作目录", cwd_width),
+        pad_to_width("Title", title_width),
+        pad_to_width("Working dir", cwd_width),
     )];
     for cell in &cells {
         lines.push(format!(
@@ -933,12 +960,12 @@ pub fn render_session_resume_table(rows: &[SessionResumeTableRow]) -> String {
     lines.join("\n")
 }
 
-/// 各单元格的最大显示宽度。
+/// Maximum display width of each cell.
 fn widest(cells: &[PreparedResumeRow], key: impl Fn(&PreparedResumeRow) -> &str) -> usize {
     cells.iter().map(key).map(display_width).max().unwrap_or(0)
 }
 
-/// 清洗单元格并统一缺失值：控制字符替换为空格，空白（含空串）渲染 `—`。
+/// Sanitizes cells and unifies missing values: control characters become spaces, blank (including empty) renders `—`.
 fn prepare_resume_row(row: &SessionResumeTableRow) -> PreparedResumeRow {
     PreparedResumeRow {
         date: cell_text(&row.date_ymd),
@@ -957,7 +984,7 @@ fn prepare_resume_row(row: &SessionResumeTableRow) -> PreparedResumeRow {
     }
 }
 
-/// 单元格文本：控制字符清洗为空格；空白视为缺失，统一渲染 `—`。
+/// Cell text: control characters are sanitized to spaces; blank counts as missing and renders `—`.
 fn cell_text(raw: &str) -> String {
     let text = sanitize(raw);
     if text.trim().is_empty() {
@@ -967,7 +994,7 @@ fn cell_text(raw: &str) -> String {
     }
 }
 
-/// 按显示宽度右填充空格至 `width` 列；已超宽时原样返回（不截断）。
+/// Right-pads with spaces to `width` columns by display width; returned as-is when already wider (no truncation).
 fn pad_to_width(text: &str, width: usize) -> String {
     let used = display_width(text);
     if used >= width {
@@ -977,7 +1004,7 @@ fn pad_to_width(text: &str, width: usize) -> String {
     }
 }
 
-/// 尾部省略：超出 `max_width` 时按显示宽度截前缀并接 `…`（占 1 列）。
+/// Tail ellipsis: when over `max_width`, take a prefix by display width and append `…` (1 column).
 fn truncate_tail_ellipsis(text: &str, max_width: usize) -> String {
     let text = sanitize(text);
     if display_width(&text) <= max_width {
@@ -987,8 +1014,8 @@ fn truncate_tail_ellipsis(text: &str, max_width: usize) -> String {
     format!("{prefix}…")
 }
 
-/// 工作目录中间折叠：保留首段与尾段、中间接 `…`（如 `C:/…/agent-session-grep`）；
-/// 单段路径或预算过小退化为字符级中间折叠。
+/// Middle fold of a working directory: keep the first and last segments with `…` between (for example `C:/…/agent-session-grep`);
+/// a single-segment path or a tiny budget falls back to a character-level middle fold.
 fn collapse_middle(text: &str, max_width: usize) -> String {
     let text = sanitize(text);
     if display_width(&text) <= max_width {
@@ -1036,7 +1063,7 @@ fn collapse_middle(text: &str, max_width: usize) -> String {
     format!("{head_text}{sep}…{sep}{tail_text}")
 }
 
-/// 字符级中间折叠：前缀 + `…` + 后缀（单段路径或极小预算的退路）。
+/// Character-level middle fold: prefix + `…` + suffix (fallback for a single-segment path or a tiny budget).
 fn char_fold_middle(text: &str, max_width: usize) -> String {
     let prefix_width = max_width.saturating_sub(1) / 2;
     let suffix_width = max_width.saturating_sub(1) - prefix_width;
@@ -1045,7 +1072,7 @@ fn char_fold_middle(text: &str, max_width: usize) -> String {
     format!("{prefix}…{suffix}")
 }
 
-/// 按显示宽度取前缀，字符边界安全。
+/// Take a prefix by display width, char-boundary safe.
 fn take_display_prefix(text: &str, max_width: usize) -> String {
     let mut prefix = String::new();
     let mut used = 0usize;
@@ -1060,7 +1087,7 @@ fn take_display_prefix(text: &str, max_width: usize) -> String {
     prefix
 }
 
-/// 按显示宽度取后缀（从尾部累计，再恢复原顺序）。
+/// Take a suffix by display width (accumulated from the tail, then restored to the original order).
 fn take_display_suffix(text: &str, max_width: usize) -> String {
     let mut suffix: Vec<char> = Vec::new();
     let mut used = 0usize;
@@ -1075,25 +1102,25 @@ fn take_display_suffix(text: &str, max_width: usize) -> String {
     suffix.into_iter().rev().collect()
 }
 
-/// 字符串显示宽度：宽字符（CJK、emoji 等）按 2 列，零宽字符按 0 列。
+/// Display width of a string: wide characters (CJK, emoji, etc.) count 2 columns, zero-width characters 0.
 fn display_width(text: &str) -> usize {
     text.chars().map(char_display_width).sum()
 }
 
-/// 零宽字符：终端不占列，但仍是一个 `char`。按 1 列计会让含变体选择符的
-/// emoji（`⚠\u{FE0F}`）或组合重音的拉丁文把列宽算多，同样撑歪表格。
+/// Zero-width characters: they take no terminal column but are still a `char`. Counting them as 1 column makes
+/// emoji with a variation selector (`⚠\u{FE0F}`) or Latin with combining accents too wide and likewise skews the table.
 fn is_zero_width(code: u32) -> bool {
-    (0x0300..=0x036F).contains(&code) // 组合附加符号
-        || (0x200B..=0x200F).contains(&code) // 零宽空格/连接符/方向标记
-        || (0xFE00..=0xFE0F).contains(&code) // 变体选择符（emoji presentation）
-        || code == 0xFEFF // BOM / 零宽不换行空格
-        || (0xE0100..=0xE01EF).contains(&code) // 变体选择符补充
+    (0x0300..=0x036F).contains(&code) // combining diacritical marks
+        || (0x200B..=0x200F).contains(&code) // zero-width space/joiners/direction marks
+        || (0xFE00..=0xFE0F).contains(&code) // variation selectors (emoji presentation)
+        || code == 0xFEFF // BOM / zero-width no-break space
+        || (0xE0100..=0xE01EF).contains(&code) // variation selectors supplement
 }
 
-/// emoji 与其它按 2 列渲染的符号（UAX #11 East_Asian_Width=W 中的非 CJK 部分）。
+/// Emoji and other symbols rendered at 2 columns (the non-CJK part of UAX #11 East_Asian_Width=W).
 ///
-/// AI 编程会话正文里 ✅ ❌ 🚀 🎉 ⭐ 极常见；按 1 列计会让 `search` 的五列
-/// 会话表在含 emoji 的行整体右移，用户看到的是错位而不是表格。
+/// The emoji ✅ ❌ 🚀 🎉 ⭐ are very common in AI coding-session text; counting them as 1 column shifts rows
+/// containing emoji in the five-column `search` session table to the right, so users see misalignment, not a table.
 fn is_wide_symbol(code: u32) -> bool {
     matches!(code,
         0x231A..=0x231B      // ⌚⌛
@@ -1118,30 +1145,30 @@ fn is_wide_symbol(code: u32) -> bool {
         | 0x27B0 | 0x27BF
         | 0x2B1B..=0x2B1C
         | 0x2B50 | 0x2B55
-        | 0x1F000..=0x1FAFF  // 麻将/牌/emoji 各区段
+        | 0x1F000..=0x1FAFF  // mahjong/cards/emoji blocks
     )
 }
 
-/// 单字符显示宽度：宽字符 2 列、零宽字符 0 列，其余 1 列。
+/// Display width of one character: wide 2 columns, zero-width 0 columns, everything else 1.
 fn char_display_width(c: char) -> usize {
     let code = c as u32;
     if is_zero_width(code) {
         return 0;
     }
-    if (0x1100..=0x115F).contains(&code) // 谚文字母
-        || (0x2E80..=0x303E).contains(&code) // CJK 部首与标点
-        || (0x3041..=0x33FF).contains(&code) // 假名、CJK 兼容
-        || (0x3400..=0x4DBF).contains(&code) // CJK 扩展 A
-        || (0x4E00..=0x9FFF).contains(&code) // CJK 统一表意文字
-        || (0xA000..=0xA4CF).contains(&code) // 彝文
-        || (0xA960..=0xA97F).contains(&code) // 谚文字母扩展 A
-        || (0xAC00..=0xD7A3).contains(&code) // 谚文音节
-        || (0xF900..=0xFAFF).contains(&code) // CJK 兼容表意文字
-        || (0xFE10..=0xFE19).contains(&code) // 竖排形式
-        || (0xFE30..=0xFE4F).contains(&code) // CJK 兼容形式
-        || (0xFF00..=0xFF60).contains(&code) // 全角形式
-        || (0xFFE0..=0xFFE6).contains(&code) // 全角符号
-        || (0x20000..=0x3FFFD).contains(&code) // CJK 扩展 B 及以后
+    if (0x1100..=0x115F).contains(&code) // Hangul Jamo
+        || (0x2E80..=0x303E).contains(&code) // CJK radicals and punctuation
+        || (0x3041..=0x33FF).contains(&code) // Kana, CJK compatibility
+        || (0x3400..=0x4DBF).contains(&code) // CJK Extension A
+        || (0x4E00..=0x9FFF).contains(&code) // CJK Unified Ideographs
+        || (0xA000..=0xA4CF).contains(&code) // Yi
+        || (0xA960..=0xA97F).contains(&code) // Hangul Jamo Extended-A
+        || (0xAC00..=0xD7A3).contains(&code) // Hangul Syllables
+        || (0xF900..=0xFAFF).contains(&code) // CJK Compatibility Ideographs
+        || (0xFE10..=0xFE19).contains(&code) // Vertical Forms
+        || (0xFE30..=0xFE4F).contains(&code) // CJK Compatibility Forms
+        || (0xFF00..=0xFF60).contains(&code) // Fullwidth Forms
+        || (0xFFE0..=0xFFE6).contains(&code) // Fullwidth Signs
+        || (0x20000..=0x3FFFD).contains(&code) // CJK Extension B and later
         || is_wide_symbol(code)
     {
         2
@@ -1226,10 +1253,10 @@ mod tests {
             lines,
             [
                 "session ses_v1_aaa  (provider claude-code)",
-                "命令：(cd /home/u/proj && claude --resume abc-123)",
-                "工作目录：/home/u/proj",
-                "权限模式：未核验（默认不带，不自动加 yolo/full-auto）",
-                "dry-run：未执行。加 --yes 实际恢复。",
+                "Command: (cd /home/u/proj && claude --resume abc-123)",
+                "Working directory: /home/u/proj",
+                "Permission mode: unverified (none by default; yolo/full-auto is never added automatically)",
+                "dry-run: nothing was run. Add --yes to actually resume.",
             ]
         );
     }
@@ -1252,11 +1279,11 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l.starts_with("首次使用：已强制预览未执行")),
+                .any(|l| l.starts_with("First use: preview was forced and nothing was run")),
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|l| l.contains("--yes 已被忽略")),
+            lines.iter().any(|l| l.contains("--yes was ignored")),
             "{lines:?}"
         );
     }
@@ -1278,8 +1305,8 @@ mod tests {
             lines,
             [
                 "session ses_v1_bbb  (provider —)",
-                "不可恢复：no resume metadata claims",
-                "说明：历史仍可检索，只是无法原地恢复。",
+                "Cannot resume: no resume metadata claims",
+                "Note: the history is still searchable; it just cannot be resumed in place.",
             ]
         );
     }
@@ -1300,12 +1327,12 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|l| l == "已执行：provider 进程已启动并退出。")
+                .any(|l| l == "Executed: the provider process was started and has exited.")
         );
         assert!(
             lines
                 .iter()
-                .any(|l| l == "权限模式：--dangerously-bypass-approvals-and-sandbox")
+                .any(|l| l == "Permission mode: --dangerously-bypass-approvals-and-sandbox")
         );
     }
 
@@ -1399,7 +1426,10 @@ mod tests {
         let lines = render_success("search", Outcome::Success, &data, &Page::default());
         assert_eq!(
             lines,
-            ["no hits", "提示：试试更短或更少的关键词（如只搜一个词）。",]
+            [
+                "no hits",
+                "Tip: try shorter or fewer keywords (for example a single word).",
+            ]
         );
     }
 
@@ -1417,7 +1447,7 @@ mod tests {
                 "1 hit(s) (generation 3)",
                 "  1. msg_v1_aaaa  score 2.00",
                 "truncated: max_items",
-                "还有更多结果：复制下面这行追加 --cursor 即可翻页（cursor 约 15 分钟有效）",
+                "More results: copy the line below to add --cursor and fetch the next page (the cursor is valid for about 15 minutes)",
                 "  --cursor tok.abc",
             ]
         );
@@ -1425,7 +1455,7 @@ mod tests {
 
     #[test]
     fn search_renders_hit_text_preview_when_present() {
-        // human 渲染前由 CLI 附加 text 字段：命中带上正文预览时显示片段行。
+        // The CLI attaches a text field before human rendering: a hit carrying a text preview shows a snippet line.
         let data = json!({
             "hits": [{ "id": "msg_v1_aaaa", "score": 2.0, "text": "这是一条关于配置的正文" }],
             "generation": 3,
@@ -1444,8 +1474,8 @@ mod tests {
 
     #[test]
     fn search_renders_snippet_field_when_present() {
-        // 旧字段名兼容：渲染器对 snippet/text 两者都认（ADR-0008 后摘要由
-        // text 承载，snippet 回退读取）。
+        // Legacy field name compatibility: the renderer accepts both snippet and text (since ADR-0008 the
+        // snippet is carried by text and snippet is read as a fallback).
         let data = json!({
             "hits": [{ "id": "msg_v1_aaaa", "score": 2.0, "snippet": "新的 snippet 字段" }],
             "generation": 3,
@@ -1476,7 +1506,7 @@ mod tests {
         );
     }
 
-    /// 渲染一条带 `text` 的命中，返回片段预览行（测试固定：预览行是最后一行）。
+    /// Renders one hit carrying `text` and returns the snippet preview line (the tests fix that the preview line is the last line).
     fn rendered_preview_line(text: &str, why_matched: Option<Value>) -> String {
         let mut hit = json!({ "id": "msg_v1_aaaa", "score": 2.0, "text": text });
         if let Some(terms) = why_matched {
@@ -1493,8 +1523,8 @@ mod tests {
 
     #[test]
     fn search_preview_recenters_on_late_literal_term() {
-        // Application 的 text 窗口默认 2000 字符、锚点约在 1/3 处；≤120 字符的
-        // human 预览必须挪到命中上（大小写不敏感），否则长窗口命中在 CLI 不可见。
+        // The application text window defaults to 2000 characters with the anchor near 1/3; a human preview of
+        // at most 120 characters must move onto the hit (case-insensitive), otherwise a long-window hit is invisible in the CLI.
         let text = format!("{} NEEDLE {}", "x".repeat(300), "y".repeat(300));
         let line = rendered_preview_line(&text, Some(json!(["needle"])));
         assert_eq!(
@@ -1505,7 +1535,7 @@ mod tests {
 
     #[test]
     fn search_preview_keeps_term_at_text_start() {
-        // 命中就在正文开头：左侧无可取上下文，预览等于既有前缀。
+        // The hit is at the very start of the text: no context to the left, so the preview equals the existing prefix.
         let text = format!("needle {}", "x".repeat(300));
         let line = rendered_preview_line(&text, Some(json!(["needle"])));
         assert_eq!(line, format!("     needle {}", "x".repeat(113)));
@@ -1513,7 +1543,7 @@ mod tests {
 
     #[test]
     fn search_preview_keeps_term_at_text_end() {
-        // 命中在正文末尾：右侧无上下文，预览在文本尾部收口。
+        // The hit is at the end of the text: no context to the right, so the preview closes at the tail.
         let text = format!("{}needle", "x".repeat(300));
         let line = rendered_preview_line(&text, Some(json!(["needle"])));
         assert_eq!(line, format!("     {}needle", "x".repeat(40)));
@@ -1521,7 +1551,7 @@ mod tests {
 
     #[test]
     fn search_preview_falls_back_to_prefix_without_terms() {
-        // 无 why_matched 或词元未命中 → 既有前缀行为不变。
+        // No why_matched or no term hit -> the existing prefix behaviour is unchanged.
         let text = format!("{}needle", "x".repeat(300));
         let prefix = format!("     {}", "x".repeat(120));
         assert_eq!(rendered_preview_line(&text, None), prefix);
@@ -1533,7 +1563,7 @@ mod tests {
 
     #[test]
     fn search_preview_sanitizes_control_characters_around_the_term() {
-        // 窗口挪到命中上后，控制字符仍走 preview 的单行化规则（换成空格）。
+        // After the window moves onto the hit, control characters still follow preview's single-line rule (replaced by spaces).
         let text = format!("{}\tneedle\n{}", "x".repeat(300), "y".repeat(300));
         let line = rendered_preview_line(&text, Some(json!(["needle"])));
         assert_eq!(
@@ -1545,14 +1575,14 @@ mod tests {
 
     #[test]
     fn search_preview_keeps_short_text_unchanged() {
-        // 正文不超预览上限：整体输出，不做任何位移。
+        // The text does not exceed the preview limit: output whole, no shifting.
         let line = rendered_preview_line("short needle text", Some(json!(["needle"])));
         assert_eq!(line, "     short needle text");
     }
 
     #[test]
     fn search_preview_prefers_earliest_position_over_term_order() {
-        // 锚点由正文位置决定：命中更早的词元胜出，与 why_matched 顺序无关。
+        // The anchor is decided by position in the text: the earlier hit wins, independent of why_matched order.
         let text = format!("{}first{}second", "x".repeat(300), "y".repeat(300));
         let line = rendered_preview_line(&text, Some(json!(["second", "first"])));
         assert!(line.contains("first"), "{line}");
@@ -1561,8 +1591,8 @@ mod tests {
 
     #[test]
     fn search_preview_maps_expansion_offsets_to_original_characters() {
-        // İ 的小写展开是 i + U+0307：按展开偏移切片会切碎原字符，预览必须
-        // 回映到原字符边界（与 Application 命中窗口同一规则）。
+        // The lowercase expansion of İ is i + U+0307: slicing by an expanded offset would split the original
+        // character, so the preview must map back to original character boundaries (same rule as the application hit window).
         let text = format!("{}İSTANBUL tail", "x".repeat(300));
         let line = rendered_preview_line(&text, Some(json!(["i\u{307}stan"])));
         assert!(line.contains("İSTAN"), "{line}");
@@ -1576,23 +1606,29 @@ mod tests {
             "generation": 1,
             "truncation": { "truncated": false, "reason": null },
         });
-        // has_more 但无令牌：宁缺续页行，也不渲染无法使用的提示。
+        // has_more but no token: better no continuation line than an unusable hint.
         let page = Page {
             next_cursor: None,
             has_more: true,
         };
         assert_eq!(
             render_success("search", Outcome::Success, &data, &page),
-            ["no hits", "提示：试试更短或更少的关键词（如只搜一个词）。",]
+            [
+                "no hits",
+                "Tip: try shorter or fewer keywords (for example a single word).",
+            ]
         );
-        // 有令牌但 has_more=false：同样不给续页行。
+        // A token but has_more=false: likewise no continuation line.
         let page = Page {
             next_cursor: Some("tok".into()),
             has_more: false,
         };
         assert_eq!(
             render_success("search", Outcome::Success, &data, &page),
-            ["no hits", "提示：试试更短或更少的关键词（如只搜一个词）。",]
+            [
+                "no hits",
+                "Tip: try shorter or fewer keywords (for example a single word).",
+            ]
         );
     }
 
@@ -1608,7 +1644,7 @@ mod tests {
             lines,
             [
                 "no hits",
-                "提示：试试更短或更少的关键词（如只搜一个词）。",
+                "Tip: try shorter or fewer keywords (for example a single word).",
                 "truncated: ?"
             ]
         );
@@ -1626,7 +1662,7 @@ mod tests {
             "truncation": { "truncated": false, "reason": null },
         });
         let lines = render_success("list", Outcome::Success, &data, &Page::default());
-        // 控制字符替换为空格后按 60 字符截断："a b c" 5 字符 + 55 个 d。
+        // Control characters become spaces, then truncated at 60 characters: "a b c" is 5 characters + 55 d.
         let expected_preview = format!("a b c{}", "d".repeat(55));
         assert_eq!(expected_preview.chars().count(), LIST_PREVIEW_CHARS);
         assert_eq!(
@@ -1652,8 +1688,8 @@ mod tests {
 
     #[test]
     fn list_renders_title_instead_of_payload_preview_when_present() {
-        // 派生标题（#6）：会话条目带 title 键时展示标题；无标题键保持
-        // payload 预览行（字节兼容既有输出）。
+        // Derived title (#6): session entries with a title key show the title; without one the
+        // payload preview line is kept (byte-compatible with the existing output).
         let data = json!({
             "entries": [
                 {
@@ -1693,7 +1729,7 @@ mod tests {
 
     #[test]
     fn show_renders_curated_fields_only() {
-        // human 模式只展示 role/text/timestamp/session；内部字段留给 json 模式。
+        // human mode shows only role/text/timestamp/session; internal fields are left to json mode.
         let data = json!({
             "entity": {
                 "text": "hello",
@@ -1714,7 +1750,7 @@ mod tests {
                 "timestamp: 2026-07-28T00:00:00Z",
                 "session: ses_v1_abc",
                 "text: hello",
-                "用 context <session> 展开这个会话的完整上下文。",
+                "Use context <session> to expand the full context of this session.",
             ]
         );
     }
@@ -1728,8 +1764,8 @@ mod tests {
 
     #[test]
     fn show_session_entity_falls_back_to_generic_kv() {
-        // 会话容器没有 role/text：不套消息投影，按顶层字段展开；无 `?`、
-        // 无编造的 context 提示。
+        // A session container has no role/text: no message projection, expand by top-level fields; no `?`,
+        // no invented context hint.
         let data = json!({
             "entity": {
                 "document": "doc_v1_x",
@@ -1772,8 +1808,8 @@ mod tests {
 
     #[test]
     fn show_message_without_session_omits_fabricated_hint() {
-        // 会话引用未知时 `context <session>` 提示无从执行：保留四行投影，
-        // 不渲染提示行。
+        // With an unknown session reference the `context <session>` hint cannot be run: keep the four-line
+        // projection and do not render the hint line.
         let data = json!({
             "entity": {
                 "role": "user",
@@ -1795,8 +1831,8 @@ mod tests {
 
     #[test]
     fn show_legacy_bare_text_payload_gets_curated_projection() {
-        // main.rs 对非 JSON payload 的兜底形状 {role: null, text: <bytes>}：
-        // 仍是消息实体，走 curated 投影而非 kv。
+        // The main.rs fallback shape {role: null, text: <bytes>} for non-JSON payloads:
+        // still a message entity, takes the curated projection rather than kv.
         let data = json!({ "entity": { "role": null, "text": "raw bytes" } });
         let lines = render_success("show", Outcome::Success, &data, &Page::default());
         assert_eq!(
@@ -1832,9 +1868,9 @@ mod tests {
             "generation": 9,
         });
         let lines = render_success("context", Outcome::Partial, &data, &Page::default());
-        // msg_v1_b 的 100 个 t 超过 CONTEXT_TEXT_CHARS：截断并标注真实 wire id。
+        // The 100 t characters of msg_v1_b exceed CONTEXT_TEXT_CHARS: truncated and labelled with the real wire id.
         let truncated_text = format!(
-            "{}…(已截断,用 show msg_v1_b 看全文)",
+            "{}…(truncated; use show msg_v1_b for the full text)",
             "t".repeat(CONTEXT_TEXT_CHARS)
         );
         assert_eq!(
@@ -1865,7 +1901,7 @@ mod tests {
         assert_eq!(
             lines[1],
             format!(
-                "  1. [user] {}…(已截断,用 show msg_v1_only_id 看全文)",
+                "  1. [user] {}…(truncated; use show msg_v1_only_id for the full text)",
                 "t".repeat(CONTEXT_TEXT_CHARS)
             )
         );
@@ -1885,7 +1921,7 @@ mod tests {
         let lines = render_success("context", Outcome::Success, &data, &Page::default());
         assert_eq!(
             lines[1],
-            format!("  1. [user] {}…(已截断)", "t".repeat(CONTEXT_TEXT_CHARS))
+            format!("  1. [user] {}…(truncated)", "t".repeat(CONTEXT_TEXT_CHARS))
         );
     }
 
@@ -1919,8 +1955,8 @@ mod tests {
 
     #[test]
     fn status_renders_usage_line_when_projection_present() {
-        // usage 投影存在且有事实时追加汇总行；sessions==0 是"无事实"（未知），
-        // 不是"用量为零"——两种措辞必须区分。
+        // When the usage projection exists with facts a summary line is appended; sessions==0 means "no facts"
+        // (unknown), not "zero usage" - the two wordings must stay distinct.
         let data = json!({
             "catalog_count": 5,
             "generation": 2,
@@ -1941,7 +1977,7 @@ mod tests {
             [
                 "entities: 5",
                 "generation: 2",
-                "usage: 2 个会话 input 108 output 53 cache_read 32（derived 1 事件）",
+                "usage: 2 session(s) input 108 output 53 cache_read 32 (derived 1 event(s))",
             ]
         );
 
@@ -1965,7 +2001,7 @@ mod tests {
             [
                 "entities: 5",
                 "generation: 2",
-                "usage: 无 provider 用量记录（0 个会话携带 usage 事实）",
+                "usage: no provider usage records (0 sessions carry usage facts)",
             ]
         );
     }
@@ -1978,7 +2014,7 @@ mod tests {
 
     #[test]
     fn status_renders_repo_aggregation_lines() {
-        // 有 repo 事实：每仓库一行（slug + 会话数），顺序与后端聚合一致。
+        // With repo facts: one line per repository (slug + session count), in the same order as the backend aggregate.
         let data = json!({
             "catalog_count": 5,
             "generation": 2,
@@ -1993,12 +2029,12 @@ mod tests {
             [
                 "entities: 5",
                 "generation: 2",
-                "repos: 2 个仓库",
-                "  github.com/o/shared  2 个会话",
-                "  github.com/o/solo  1 个会话",
+                "repos: 2 repo(s)",
+                "  github.com/o/shared  2 session(s)",
+                "  github.com/o/solo  1 session(s)",
             ]
         );
-        // 空列表 = 无 repo 身份记录（未知 ≠ 零）。
+        // Empty list = no repo identity recorded (unknown != zero).
         let empty = json!({ "catalog_count": 5, "generation": 2, "repos": [] });
         let lines = render_success("status", Outcome::Success, &empty, &Page::default());
         assert_eq!(
@@ -2006,7 +2042,7 @@ mod tests {
             [
                 "entities: 5",
                 "generation: 2",
-                "repos: 无仓库身份记录（0 个会话派生 repo slug）",
+                "repos: no repository identity records (0 sessions derived a repo slug)",
             ]
         );
     }
@@ -2051,12 +2087,12 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "sources: 2（本次扫描的源文件数）",
-                "emitted: 3（本次新解析的消息条数）",
-                "unchanged: 7（未变化的已有消息条数，不是文件数）",
-                "skipped: 0（因格式无法入库的消息条数）",
-                "generation: 4（当前入库代次）",
-                "总结：新增 3 条消息。",
+                "sources: 2 (source files scanned in this run)",
+                "emitted: 3 (messages newly parsed in this run)",
+                "unchanged: 7 (existing messages that did not change; a message count, not a file count)",
+                "skipped: 0 (messages that could not be stored because of their format)",
+                "generation: 4 (current ingest generation)",
+                "Summary: 3 new message(s).",
             ]
         );
         let data = json!({
@@ -2079,8 +2115,8 @@ mod tests {
 
     #[test]
     fn ingest_renders_dedicated_single_source_fields() {
-        // ingest 响应没有 `sources` 字段：专属版式恒报 1（单文件），只渲染
-        // 响应实际携带的字段，无 `sources: ?`。
+        // An ingest response has no `sources` field: the dedicated layout always reports 1 (single file) and renders
+        // only the fields the response actually carries, with no `sources: ?`.
         let data = json!({
             "variant": "claude-code/jsonl-v1",
             "emitted": 3,
@@ -2095,19 +2131,19 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "sources: 1（本次扫描的源文件数）",
+                "sources: 1 (source files scanned in this run)",
                 "variant: claude-code/jsonl-v1",
                 "source_fp: b3:abcd",
-                "committed: 3（本次新入库的消息条数）",
-                "diagnostics: 1（解析诊断条数）",
-                "总结：新增 3 条消息。",
+                "committed: 3 (messages newly stored in this run)",
+                "diagnostics: 1 (parse diagnostics)",
+                "Summary: 3 new message(s).",
             ]
         );
     }
 
     #[test]
     fn ingest_unchanged_file_summarizes_no_new_messages() {
-        // 重复 ingest 未变化的文件：committed 为 0，结论行如实报"无变化"。
+        // Re-ingesting an unchanged file: committed is 0 and the summary line honestly reports "no change".
         let data = json!({
             "variant": "claude-code/jsonl-v1",
             "emitted": 3,
@@ -2122,12 +2158,12 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "sources: 1（本次扫描的源文件数）",
+                "sources: 1 (source files scanned in this run)",
                 "variant: claude-code/jsonl-v1",
                 "source_fp: b3:abcd",
-                "committed: 0（本次新入库的消息条数）",
-                "diagnostics: 0（解析诊断条数）",
-                "总结：没有新增消息（源文件未变化）。",
+                "committed: 0 (messages newly stored in this run)",
+                "diagnostics: 0 (parse diagnostics)",
+                "Summary: no new messages (the source files did not change).",
             ]
         );
     }
@@ -2135,7 +2171,7 @@ mod tests {
     #[test]
     fn ingest_missing_fields_render_nothing_not_question_marks() {
         let lines = render_success("ingest", Outcome::Success, &json!({}), &Page::default());
-        assert_eq!(lines, ["sources: 1（本次扫描的源文件数）"]);
+        assert_eq!(lines, ["sources: 1 (source files scanned in this run)"]);
     }
 
     #[test]
@@ -2168,10 +2204,10 @@ mod tests {
 
     #[test]
     fn search_table_appends_wire_id_next_step_commands() {
-        // 2026-08-29 审计：human search 只出五列表，表里的 Session ID 是 provider
-        // 原生 id，`context <它>` 会 exit 2；`--help` 承诺的
-        // search → show <msg_id> → context <ses_id> 因此断在第一步。
-        // 表后必须补可直接复制的 wire-id 命令。
+        // 2026-08-29 audit: human search printed only the five-column table, whose Session ID is the provider
+        // native id and `context <it>` exits 2; the search -> show <msg_id> -> context <ses_id>
+        // promised by `--help` therefore broke at the first step.
+        // Copy-pasteable wire-id commands must follow the table.
         let data = json!({
             "generation": 3,
             "hits": [{
@@ -2185,28 +2221,28 @@ mod tests {
                 "provider": "claude-code",
                 "title": "hit body",
                 "working_directory": "C:/dev/x",
-                // provider 原生 id：任何 wire-id 命令都不接受它
+                // provider-native id: no wire-id command accepts it
                 "session_id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
             }],
         });
         let lines = render_success("search", Outcome::Success, &data, &Page::default());
         assert!(
-            lines.iter().any(|line| line.contains("会话标题")),
-            "冻结的五列表头必须保留: {lines:?}"
+            lines.iter().any(|line| line.contains("Title")),
+            "the frozen five-column header must be kept: {lines:?}"
         );
         assert!(
             lines.iter().any(|line| line == "  context ses_v1_s1"),
-            "缺少可复制的 context wire-id 命令: {lines:?}"
+            "missing copy-pasteable context wire-id command: {lines:?}"
         );
         assert!(
             lines.iter().any(|line| line == "  show msg_v1_m1"),
-            "缺少可复制的 show wire-id 命令: {lines:?}"
+            "missing copy-pasteable show wire-id command: {lines:?}"
         );
     }
 
     #[test]
     fn search_table_without_hit_ids_fabricates_no_next_step() {
-        // 没有 wire id 就不出提示，绝不臆造 id。
+        // No wire id means no hint, and never an invented id.
         let data = json!({
             "generation": 3,
             "hits": [],
@@ -2220,8 +2256,8 @@ mod tests {
         });
         let lines = render_success("search", Outcome::Success, &data, &Page::default());
         assert!(
-            !lines.iter().any(|line| line.contains("下一步")),
-            "无 hits 时不得出下一步提示: {lines:?}"
+            !lines.iter().any(|line| line.contains("Next steps")),
+            "no next-step hint is allowed when there are no hits: {lines:?}"
         );
     }
 
@@ -2235,14 +2271,14 @@ mod tests {
             "ses_v1_abc",
         )];
         let output = render_session_resume_table(&rows);
-        // 列宽：日期 10、Provider 11（内容全宽）、Session ID 10；
-        // 剩余 100 - 10 - 11 - 10 - 12 = 57 → 标题 19、工作目录 37。
+        // Column widths: date 10, Provider 11 (full content width), Session ID 10;
+        // remaining 100 - 10 - 11 - 10 - 12 = 57 -> title 19, working dir 37.
         let header = format!(
-            "日期{} | Provider{} | 会话标题{} | 工作目录{} | Session ID",
+            "Date{} | Provider{} | Title{} | Working dir{} | Session ID",
             " ".repeat(6),
             " ".repeat(3),
-            " ".repeat(11),
-            " ".repeat(29),
+            " ".repeat(14),
+            " ".repeat(26),
         );
         let body = format!(
             "2026-08-14 | claude-code | 配置数据库连接{} | C:/dev/agent-session-grep{} | ses_v1_abc",
@@ -2265,12 +2301,12 @@ mod tests {
         )];
         let output = render_session_resume_table(&rows);
         let body = output.lines().nth(1).unwrap();
-        // Session ID 是末列且不加填充：整行必须以完整 ID 收尾。
+        // Session ID is the last column and unpadded: the whole line must end with the full ID.
         assert!(
             body.ends_with(&session_id),
             "session id truncated: {body:?}"
         );
-        // Provider 按内容全宽：完整出现且紧跟列分隔符。
+        // Provider takes its full content width: it appears whole and right before the column separator.
         assert!(
             body.contains(&format!("{provider} |")),
             "provider truncated: {body:?}"
@@ -2284,7 +2320,7 @@ mod tests {
             resume_row("", "", None, None, "ses_v1_uvw"),
         ];
         let output = render_session_resume_table(&rows);
-        // 列宽：日期 10、Provider 8、Session ID 10；剩余 60 → 标题 21、工作目录 39。
+        // Column widths: date 10, Provider 8, Session ID 10; remaining 60 -> title 21, working dir 39.
         let row1 = format!(
             "—{} | codex{} | —{} | —{} | ses_v1_xyz",
             " ".repeat(9),
@@ -2305,22 +2341,22 @@ mod tests {
 
     #[test]
     fn collapse_middle_keeps_head_and_tail_segments() {
-        // 30 列预算：首段 C:/Users、尾段 agent-session-grep，中间折叠。
+        // 30-column budget: first segment C:/Users, last segment agent-session-grep, folded in the middle.
         assert_eq!(
             collapse_middle("C:/Users/someone/dev/agent-session-grep", 30),
             "C:/Users/…/agent-session-grep"
         );
-        // 反斜杠路径同样折叠，分隔符保持原样。
+        // Backslash paths fold the same way, the separator is kept as is.
         assert_eq!(
             collapse_middle(r"C:\Users\someone\dev\agent-session-grep", 30),
             r"C:\Users\…\agent-session-grep"
         );
-        // 宽度足够时原样返回。
+        // Returned as-is when the width is enough.
         assert_eq!(
             collapse_middle("C:/dev/agent-session-grep", 40),
             "C:/dev/agent-session-grep"
         );
-        // 单段路径退化为字符级中间折叠。
+        // A single-segment path degrades to a character-level middle fold.
         assert_eq!(
             collapse_middle("abcdefghijklmnopqrstuvwxyz", 10),
             "abcd…vwxyz"
@@ -2332,18 +2368,18 @@ mod tests {
         assert_eq!(display_width("会话标题"), 8);
         assert_eq!(display_width("abc"), 3);
         assert_eq!(display_width("2026-08-14"), 10);
-        // 12 列预算：按显示宽度截前缀（10 列）再补 `…`（1 列）。
+        // 12-column budget: take a prefix by display width (10 columns) then add `…` (1 column).
         assert_eq!(
             truncate_tail_ellipsis("这是一段非常非常长的会话标题", 12),
             "这是一段非…"
         );
-        // 未超宽不截断。
+        // Not truncated when it does not exceed the width.
         assert_eq!(truncate_tail_ellipsis("short", 12), "short");
     }
 
     #[test]
     fn resume_table_truncates_cjk_title_by_display_width() {
-        // 标题列 19：20 个 CJK 字（40 列）→ 按显示宽度保留 9 字 + `…`。
+        // Title column 19: 20 CJK characters (40 columns) -> keep 9 characters + `…` by display width.
         let rows = [resume_row(
             "2026-08-14",
             "claude-code",
@@ -2362,24 +2398,24 @@ mod tests {
 
     #[test]
     fn display_width_counts_emoji_and_astral_cjk_as_two_columns() {
-        // emoji 在终端占 2 列；按 1 列计会撑歪 search 的五列会话表。
+        // emoji take 2 columns in a terminal; counting them as 1 would skew the five-column search session table.
         assert_eq!(display_width("🚀"), 2);
         assert_eq!(display_width("✅❌"), 4);
         assert_eq!(display_width("⭐✨"), 4);
-        // CJK 扩展 B（U+20000 起）同样是宽字符。
+        // CJK Extension B (from U+20000) is also a wide character.
         assert_eq!(display_width("\u{20000}"), 2);
-        // 变体选择符与组合附加符号零宽，不额外占列。
+        // Variation selectors and combining marks are zero-width and take no extra column.
         assert_eq!(display_width("\u{26A0}\u{FE0F}"), 1);
         assert_eq!(display_width("e\u{0301}"), 1);
-        // BMP 拉丁与既有 CJK 行为不变。
+        // BMP Latin and the existing CJK behaviour are unchanged.
         assert_eq!(display_width("ok"), 2);
         assert_eq!(display_width("会话"), 4);
     }
 
     #[test]
     fn resume_table_keeps_columns_aligned_across_emoji_ascii_and_cjk_titles() {
-        // 同一列在三种标题（emoji / ASCII / CJK）下必须落在同一显示列；
-        // 回归 2026-08-29 审计：emoji 标题曾让工作目录与 Session ID 右移。
+        // The same column must land on the same display column under three kinds of title (emoji / ASCII / CJK);
+        // regression for the 2026-08-29 audit: an emoji title used to shift the working directory and Session ID right.
         let rows = [
             resume_row(
                 "2026-08-14",
@@ -2411,13 +2447,13 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>()
                 .len(),
             1,
-            "所有行的显示宽度必须一致（列对齐）: {widths:?}\n{output}"
+            "all rows must have the same display width (column alignment): {widths:?}\n{output}"
         );
     }
 
     #[test]
     fn resume_table_truncates_emoji_title_by_display_width() {
-        // 标题列 19：10 个 emoji（20 列）→ 只能放 9 个（18 列）+ `…`。
+        // Title column 19: 10 emoji (20 columns) -> only 9 fit (18 columns) + `…`.
         let rows = [resume_row(
             "2026-08-14",
             "claude-code",

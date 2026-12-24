@@ -842,8 +842,11 @@ fn prop_v3_lineage_is_reported_never_silently_dropped() {
         );
         if let Some(diagnostic) = lineage.first() {
             assert!(
-                diagnostic.contains(&format!("{} 条记录带 parentId", case.lineage_records)),
-                "seed={seed}: 诊断必须报出注入的血缘记录数 {}，实际：{diagnostic}",
+                diagnostic.contains(&format!(
+                    "{} record(s) carry parentId",
+                    case.lineage_records
+                )),
+                "seed={seed}: the diagnostic must report the injected lineage record count {}, got: {diagnostic}",
                 case.lineage_records
             );
         }

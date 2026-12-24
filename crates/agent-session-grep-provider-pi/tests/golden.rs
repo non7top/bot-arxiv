@@ -264,8 +264,8 @@ fn v3_golden_indexes_every_branch_and_reports_lineage_exactly_once() {
         report.diagnostics
     );
     assert!(
-        lineage[0].contains("version=3") && lineage[0].contains("5 条记录带 parentId"),
-        "诊断必须报出声明版本与血缘记录数（含非对话记录），实际：{}",
+        lineage[0].contains("version=3") && lineage[0].contains("5 record(s) carry parentId"),
+        "the diagnostic must report the declared version and the lineage record count (non-conversational records included), got: {}",
         lineage[0]
     );
 }

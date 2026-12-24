@@ -318,7 +318,7 @@ impl ProviderAdapter for OpenClawAdapter {
             report.session_observation.multi_session = true;
             report.session_observation.provider_session_id = MetadataResolution::Ambiguous;
             report.diagnostics.push(format!(
-                "文件包含 {} 个不同 id——单文件=单会话，全部消息归属首个会话 {}",
+                "the file contains {} different ids - one file = one session, all messages belong to the first session {}",
                 session_ids.len(),
                 session_ids[0]
             ));

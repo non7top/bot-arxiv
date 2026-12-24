@@ -138,7 +138,7 @@ fn read_on_missing_catalog_fails_closed_without_writing() {
     let out = sb.run(&["--db", &db_s, "status"]);
     assert_eq!(out.status.code(), Some(6), "stderr={}", stderr(&out));
     let err = stderr(&out);
-    assert!(err.contains("catalog 不存在"), "stderr={err}");
+    assert!(err.contains("catalog does not exist"), "stderr={err}");
     let expected = format!("agent-session-grep --db {db_s} sync --discover");
     assert!(err.contains(&expected), "stderr={err}");
 
@@ -180,7 +180,7 @@ fn doctor_on_missing_catalog_gives_sync_guidance_without_writing() {
     let out = sb.run(&["doctor", "--db", &db_s]);
     assert_eq!(out.status.code(), Some(6), "stderr={}", stderr(&out));
     let err = stderr(&out);
-    assert!(err.contains("catalog 不存在"), "stderr={err}");
+    assert!(err.contains("catalog does not exist"), "stderr={err}");
     let expected = format!("agent-session-grep --db {db_s} sync --discover");
     assert!(err.contains(&expected), "stderr={err}");
 
@@ -252,8 +252,8 @@ fn unresolvable_default_path_gives_actionable_guidance() {
     assert_eq!(frame["error"]["code"], "invalid_request", "{frame}");
     let message = frame["error"]["message"].as_str().unwrap_or_default();
     assert!(
-        message.contains("--db") && message.contains("可显式传"),
-        "默认路径解析失败必须给出显式 --db 指引: {frame}"
+        message.contains("--db") && message.contains("pass `--db <path>`"),
+        "a failed default path resolution must give explicit --db guidance: {frame}"
     );
 }
 
@@ -280,15 +280,15 @@ fn sync_discover_zero_sources_says_to_specify_one_explicitly() {
     let out = sb.run(&["--db", &db_s, "sync", "--discover"]);
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert!(
-        stderr(&out).contains("显式指定源"),
+        stderr(&out).contains("name the source files explicitly"),
         "stderr={}",
         stderr(&out)
     );
     let text = stdout(&out);
     assert!(text.contains("sources: 0"), "{text}");
     assert!(
-        !text.contains("源文件未变化"),
-        "零发现时不得声称源文件未变化: {text}"
+        !text.contains("the source files did not change"),
+        "zero discovery must not claim the source files did not change: {text}"
     );
 }
 
@@ -318,11 +318,11 @@ fn human_search_projection_stays_readable() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     let text = stdout(&out);
 
-    // 冻结的五列投影（human.rs）：日期 | Provider | 会话标题 | 工作目录 | Session ID。
-    for header in ["日期", "Provider", "会话标题", "工作目录", "Session ID"] {
+    // Frozen five-column projection (human.rs): Date | Provider | Title | Working dir | Session ID.
+    for header in ["Date", "Provider", "Title", "Working dir", "Session ID"] {
         assert!(
             text.contains(header),
-            "human search 必须保留五列投影（缺 {header}）: {text}"
+            "human search must keep the five-column projection (missing {header}): {text}"
         );
     }
     // 时间 / provider / 项目（工作目录）/ 命中文本（标题列 = 最高相关度命中的
@@ -332,7 +332,7 @@ fn human_search_projection_stays_readable() {
     assert!(text.contains("C:/dev/first-run"), "{text}");
     assert!(text.contains("first-run"), "{text}");
     // 可采取的动作：wire-id 命令可直接复制（表里的原生 Session ID 不是 wire id）。
-    assert!(text.contains("下一步"), "{text}");
+    assert!(text.contains("Next steps"), "{text}");
     assert!(text.contains("show msg_v1_"), "{text}");
     assert!(text.contains("context ses_v1_"), "{text}");
 }
