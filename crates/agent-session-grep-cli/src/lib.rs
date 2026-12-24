@@ -14,6 +14,7 @@
 //! 参数解析刻意手写、不引第三方 CLI 框架——切片阶段只需最小可用面。
 //! 输出走 Robot-JSON 雏形（每行一个 JSON 对象），为后续 CONTRACT 对齐留口。
 
+mod antigravity_sidecar;
 mod hooks;
 mod human;
 mod mcp;
@@ -3321,16 +3322,17 @@ fn semantic_floor_override() -> Result<Option<f32>, ProtocolError> {
     Ok(Some(parsed))
 }
 
-/// Human search 的会话表格行按 canonical Session 去重后批量解析 Resume
-/// Metadata。此投影只在 Human 模式附加，Robot/MCP 协议形状不受影响。
+/// Human search table rows: one per canonical Session, with Resume Metadata resolved in a
+/// batch. Attached in human mode only; the Robot/MCP protocol shape is unchanged.
 ///
-/// 日期取该 Session 最近活动 timestamp 的 `YYYY-MM-DD`（批量一次查询，无 N+1）；
-/// 标题取当前页中该 Session 的最高相关度命中 `text`——标题跟随搜索排序，
-/// 与“相关度优先”不变量一致。两者缺失渲染为 `—`。
+/// The date is the `YYYY-MM-DD` of the Session's latest activity (one batch query, no N+1).
+/// The title is the derived session title, falling back to the text of the Session's best hit
+/// on the current page. Missing values render as `—`.
 fn attach_session_resume_rows(
     store: &SqliteStore,
     data: &mut serde_json::Value,
 ) -> Result<(), CliError> {
+    use agent_session_grep_ports::CatalogStore as _;
     let Some(hits) = data.get("hits").and_then(serde_json::Value::as_array) else {
         return Ok(());
     };
@@ -3346,21 +3348,32 @@ fn attach_session_resume_rows(
     let latest_ymd = store
         .latest_activity_ymd_for_sessions(&session_ids)
         .map_err(ProtocolError::from)?;
+    let derived_titles: BTreeMap<String, String> = session_ids
+        .iter()
+        .zip(
+            store
+                .session_titles(&session_ids)
+                .map_err(ProtocolError::from)?,
+        )
+        .filter_map(|(id, title)| title.map(|title| (id.as_str().to_string(), title)))
+        .collect();
     let rows: Vec<serde_json::Value> = metadata
         .iter()
         .map(|metadata| {
             let session_wire = metadata.session_id.as_str();
             let date = latest_ymd.get(session_wire).cloned();
-            let title = hits
-                .iter()
-                .filter_map(|hit| {
-                    let hit_session = hit.get("session_id").and_then(serde_json::Value::as_str)?;
-                    (hit_session == session_wire)
-                        .then_some(())
-                        .and_then(|_| hit.get("text").and_then(serde_json::Value::as_str))
-                })
-                .next()
-                .map(|text| text.to_string());
+            let title = derived_titles.get(session_wire).cloned().or_else(|| {
+                hits.iter()
+                    .filter_map(|hit| {
+                        let hit_session =
+                            hit.get("session_id").and_then(serde_json::Value::as_str)?;
+                        (hit_session == session_wire)
+                            .then_some(())
+                            .and_then(|_| hit.get("text").and_then(serde_json::Value::as_str))
+                    })
+                    .next()
+                    .map(|text| text.to_string())
+            });
             serde_json::json!({
                 "date": date,
                 "provider": metadata.provider_id,
@@ -3471,6 +3484,22 @@ fn stage_with_source(
         None => registry.iter().map(|a| a.as_ref()).collect(),
     };
     select_and_stage_source(&refs, source).map_err(Into::into)
+}
+
+/// Fills the resume metadata an Antigravity transcript does not carry (see `antigravity_sidecar`).
+fn enrich_staged(path: &str, variant: &str, staged: &mut StagedBatch) {
+    if variant.split('/').next() != Some("antigravity") {
+        return;
+    }
+    if let Some(observation) = antigravity_sidecar::observe(std::path::Path::new(path)) {
+        if let agent_session_grep_ports::MetadataResolution::Resolved(id) =
+            &observation.provider_session_id
+        {
+            staged.report.session_native_id = Some(id.clone());
+            staged.session_native_id = Some(id.clone());
+        }
+        staged.report.session_observation = observation;
+    }
 }
 
 /// 0 字节源是合法的"整源清空"批次：它必须触发 source replacement 推导
@@ -4680,7 +4709,8 @@ fn ingest_file(
         .get(path)
         .map(String::as_str)
         .or_else(|| provider_for_source_path(path));
-    let (staged, variant) = stage_with_source(&source, hint)?;
+    let (mut staged, variant) = stage_with_source(&source, hint)?;
+    enrich_staged(path, &variant, &mut staged);
 
     // 3) 提交前复核：源在 stage 期间被改写则拒绝提交（RFC-0002 §4）。
     verify_snapshot(path_ref, &snap).map_err(ProtocolError::from)?;
@@ -5053,7 +5083,7 @@ fn sync_files_inner(
             // 显式 sync 撞 tie 的分裂。路径不在任何登记根下时仍为 None，走全
             // registry probe。
             let trace_started = trace::begin();
-            let (staged, variant) = match stage_with_source(&source, hint) {
+            let (mut staged, variant) = match stage_with_source(&source, hint) {
                 Ok(pair) => pair,
                 Err(CliError(error)) if discovered => {
                     diagnostics.push(unreadable_source_diagnostic(
@@ -5069,6 +5099,7 @@ fn sync_files_inner(
                 Err(error) => return Err(error),
             };
             trace_stage += trace::elapsed(trace_started);
+            enrich_staged(path, &variant, &mut staged);
             (Some(staged), Some(variant))
         };
         if progress {
