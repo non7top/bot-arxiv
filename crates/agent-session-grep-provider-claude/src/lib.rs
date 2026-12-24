@@ -681,24 +681,24 @@ fn is_conversational(rec: &RawLine) -> bool {
         || (rec.r#type == "system" && rec.message.is_some())
 }
 
-/// 把行号序列格式化为中文定位列表；超过上限用"等 N 处"收口（bounded detail）。
+/// Formats line numbers as a locator list; beyond the limit it closes with "and more" (bounded detail).
 fn list_line_nos(nos: &[usize]) -> String {
     let mut out = String::new();
     let shown = nos.len().min(BAD_LINE_LIST_LIMIT);
     for (i, no) in nos[..shown].iter().enumerate() {
         if i > 0 {
-            out.push('、');
+            out.push_str(", ");
         }
         out.push_str(&no.to_string());
     }
     if nos.len() > shown {
-        out.push_str(&format!(" 等 {} 处", nos.len()));
+        out.push_str(&format!(" (and more, {} in total)", nos.len()));
     }
     out
 }
 
-/// 整源拒绝时的行号定位 + 修复方向（PRD R2.2）：绝不裸报 "no provider
-/// recognized"；区分"非 JSON"与"合法 JSON 但记录结构不符"，措辞不误导。
+/// Line-number locator + repair direction when the whole source is rejected (PRD R2.2): never a bare "no provider
+/// recognized"; distinguishes "not JSON" from "valid JSON with the wrong record shape" without misleading wording.
 fn bad_lines_detail(bad_lines: &[(usize, bool)]) -> String {
     let non_json: Vec<usize> = bad_lines
         .iter()
@@ -713,17 +713,20 @@ fn bad_lines_detail(bad_lines: &[(usize, bool)]) -> String {
 
     let mut parts = Vec::new();
     if !non_json.is_empty() {
-        parts.push(format!("第 {} 行不是有效 JSON", list_line_nos(&non_json)));
+        parts.push(format!(
+            "line(s) {} are not valid JSON",
+            list_line_nos(&non_json)
+        ));
     }
     if !shape.is_empty() {
         parts.push(format!(
-            "第 {} 行是合法 JSON 但记录结构不受支持",
+            "line(s) {} are valid JSON but the record shape is not supported",
             list_line_nos(&shape)
         ));
     }
     format!(
-        "{}。请修复或删除这些行后重试（该文件应为每行一条 JSON 对话记录的 Claude Code transcript）",
-        parts.join("；")
+        "{}. Fix or delete these lines and retry (the file should be a Claude Code transcript with one JSON conversation record per line)",
+        parts.join("; ")
     )
 }
 
@@ -778,7 +781,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
 
         if sample.is_empty() {
             return Err(ProviderError::AmbiguousVariant(
-                "empty input: no non-blank lines to probe；请确认该文件不是空文件，且是 Claude Code 的 JSONL transcript"
+                "empty input: no non-blank lines to probe; check that the file is not empty and is a Claude Code JSONL transcript"
                     .into(),
             ));
         }
@@ -799,8 +802,8 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                     }
                 }
                 Err(_) => {
-                    // 区分"语法非 JSON"与"合法 JSON 但 shape 不符"（如 content: 42），
-                    // 证据措辞不误导。
+                    // Distinguish "not valid JSON syntax" from "valid JSON with the wrong shape" (for example content: 42),
+                    // so the evidence wording does not mislead.
                     let is_non_json = serde_json::from_str::<serde_json::Value>(line).is_err();
                     bad_lines.push((line_no, is_non_json));
                     unmatched.push(if is_non_json {
@@ -812,14 +815,14 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             }
         }
 
-        // 样本内少量未解析行（≤ 容忍度且至少有一行可解析）不是整源拒绝的理由：
-        // 降一档置信度继续——解析阶段会对这些行逐行跳过并给出诊断（PRD R2.1）。
-        // 超过容忍度，或一行都没解析出来（整文件是垃圾而非"带破损行的 transcript"）
-        // → 整源拒绝，错误携带行号定位与修复方向（PRD R2.2）。
+        // A few unparsed lines inside the sample (<= tolerance and at least one parseable line) are no reason to reject
+        // the whole source: continue with confidence lowered one level - the parse stage skips those lines one by one and
+        // reports diagnostics (PRD R2.1). Above the tolerance, or with no parsed line at all (the whole file is garbage
+        // rather than a "transcript with broken lines") -> reject the whole source; the error carries line locators and a repair direction (PRD R2.2).
         if !bad_lines.is_empty() {
             if bad_lines.len() > SAMPLE_BROKEN_TOLERANCE || json_lines == 0 {
                 return Err(ProviderError::AmbiguousVariant(format!(
-                    "not line-delimited JSON of supported records: {}/{} sampled lines parsed。{}",
+                    "not line-delimited JSON of supported records: {}/{} sampled lines parsed. {}",
                     json_lines,
                     sample.len(),
                     bad_lines_detail(&bad_lines)
@@ -827,7 +830,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             }
             let bad_nos: Vec<usize> = bad_lines.iter().map(|(no, _)| *no).collect();
             unmatched.push(format!(
-                "第 {} 行未解析——在样本容忍度内（≤{SAMPLE_BROKEN_TOLERANCE}），置信度降一档",
+                "line(s) {} did not parse - within the sample tolerance (<={SAMPLE_BROKEN_TOLERANCE}), confidence lowered by one level",
                 list_line_nos(&bad_nos)
             ));
         }
@@ -1088,10 +1091,10 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         // 多会话诊断（PRD R3.1）：单文件=单会话。同一文件出现多个不同 sessionId
         // 时不得静默折叠——报告数量与前若干 id，归属保持首个会话不变。
         if session_ids.len() > 1 {
-            // Resume metadata 的 typed 映射（ADR-0009）：Source 携带多个不同
-            // Session ID → fail closed——multi_session 置位，且不把首条 id 当
-            // 权威 Resume 声明（provider_session_id 置 Ambiguous）；目录保持
-            // 已观测 pair 值或 Missing，由上层按 multi_session 判定不可恢复。
+            // Typed mapping of Resume metadata (ADR-0009): a Source carrying several different
+            // Session IDs fails closed - multi_session is set and the first id is not taken as an
+            // authoritative Resume claim (provider_session_id is Ambiguous); the directory keeps the
+            // observed pair value or Missing, and the upper layer judges it non-resumable by multi_session.
             report.session_observation.multi_session = true;
             report.session_observation.provider_session_id = MetadataResolution::Ambiguous;
             let mut id_list = session_ids
@@ -1099,12 +1102,12 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 .take(SESSION_ID_LIST_LIMIT)
                 .cloned()
                 .collect::<Vec<_>>()
-                .join("、");
+                .join(", ");
             if session_ids.len() > SESSION_ID_LIST_LIMIT {
-                id_list.push_str(" 等");
+                id_list.push_str(" and more");
             }
             report.diagnostics.push(format!(
-                "文件包含 {} 个不同 sessionId（{}）——单文件=单会话，全部消息归属首个会话 {}",
+                "the file contains {} different sessionIds ({}) - one file = one session, all messages belong to the first session {}",
                 session_ids.len(),
                 id_list,
                 session_ids[0]
@@ -1340,14 +1343,14 @@ mod tests {
         };
         assert!(
             msg.contains("supported records"),
-            "拒绝措辞应区分 shape 不符而非非 JSON: {msg}"
+            "the rejection wording must distinguish a shape mismatch from non-JSON: {msg}"
         );
     }
 
     #[test]
     fn probe_tolerates_broken_line_within_tolerance() {
-        // 1 条非 JSON 行 ≤ 容忍度（3）：不整源拒绝，置信度降一档
-        // （无破损时为 High → Low），并保留 tolerance 证据（PRD R2.1）。
+        // 1 non-JSON line <= tolerance (3): no whole-source rejection, confidence lowered by one level
+        // (High -> Low when nothing is broken), and the tolerance evidence is kept (PRD R2.1).
         let input = format!(
             "{}\nthis is not json\n{}",
             SAMPLE.lines().next().unwrap(),
@@ -1356,8 +1359,8 @@ mod tests {
         let r = ClaudeCodeAdapter::new().probe(input.as_bytes()).unwrap();
         assert_eq!(r.confidence, Confidence::Low);
         assert!(
-            r.unmatched_evidence.iter().any(|e| e.contains("容忍")),
-            "unmatched evidence 应说明容忍降档: {:?}",
+            r.unmatched_evidence.iter().any(|e| e.contains("tolerance")),
+            "unmatched evidence should explain the tolerance downgrade: {:?}",
             r.unmatched_evidence
         );
     }
@@ -1400,17 +1403,20 @@ mod tests {
         let ProviderError::AmbiguousVariant(msg) = &err else {
             panic!("expected AmbiguousVariant, got {err:?}");
         };
-        assert!(msg.contains("第 1、2、3、4 行"), "应列出破损行号: {msg}");
         assert!(
-            msg.contains("修复") && msg.contains("重试"),
-            "应给出修复方向: {msg}"
+            msg.contains("line(s) 1, 2, 3, 4"),
+            "the broken line numbers must be listed: {msg}"
+        );
+        assert!(
+            msg.contains("Fix") && msg.contains("retry"),
+            "the repair direction must be given: {msg}"
         );
     }
 
     #[test]
     fn parse_reports_multi_session_diagnostic_and_keeps_first_session() {
-        // 同一文件出现两个不同 sessionId（手工拼接的合并文件）：不静默折叠——
-        // 产出诊断（数量 + id），归属仍为首个会话（PRD R3.1）。
+        // The same file holds two different sessionIds (a hand-concatenated merged file): no silent folding -
+        // a diagnostic (count + ids) is emitted, and ownership stays with the first session (PRD R3.1).
         let first = SAMPLE
             .lines()
             .next()
@@ -1431,12 +1437,15 @@ mod tests {
         let diag = report
             .diagnostics
             .iter()
-            .find(|d| d.contains("不同 sessionId"))
+            .find(|d| d.contains("different sessionIds"))
             .expect("must emit a multi-session diagnostic");
-        assert!(diag.contains('2'), "诊断应含会话数量: {diag}");
+        assert!(
+            diag.contains('2'),
+            "the diagnostic must contain the session count: {diag}"
+        );
         assert!(
             diag.contains("sess-first") && diag.contains("sess-second"),
-            "诊断应含会话 id: {diag}"
+            "the diagnostic must contain the session ids: {diag}"
         );
     }
 
@@ -1451,8 +1460,8 @@ mod tests {
             !report
                 .diagnostics
                 .iter()
-                .any(|d| d.contains("不同 sessionId")),
-            "单会话文件不得产生多会话诊断: {:?}",
+                .any(|d| d.contains("different sessionIds")),
+            "a single-session file must not produce a multi-session diagnostic: {:?}",
             report.diagnostics
         );
     }
@@ -2186,8 +2195,8 @@ mod tests {
             !report
                 .diagnostics
                 .iter()
-                .any(|d| d.contains("不同 sessionId")),
-            "重复相同 sid 不得产生多会话诊断: {:?}",
+                .any(|d| d.contains("different sessionIds")),
+            "a repeated identical sid must not produce a multi-session diagnostic: {:?}",
             report.diagnostics
         );
     }
@@ -2219,8 +2228,8 @@ mod tests {
 
     #[test]
     fn parse_observation_multi_session_fails_closed() {
-        // 两个不同 sessionId → multi_session + provider_session_id Ambiguous
-        // （不把首条 id 当权威 Resume 声明）；首会话的 pair 目录保持观测值。
+        // Two different sessionIds -> multi_session + provider_session_id Ambiguous
+        // (the first id is not taken as an authoritative Resume claim); the pair directory of the first session keeps its observed value.
         let first = r#"{"type":"user","uuid":"u-1","sessionId":"sess-first","cwd":"/tmp/first-dir","message":{"role":"user","content":"hi"}}"#;
         let second = r#"{"type":"user","uuid":"u-2","sessionId":"sess-second","cwd":"/tmp/second-dir","message":{"role":"user","content":"yo"}}"#;
         let input = format!("{first}\n{second}");
@@ -2236,12 +2245,12 @@ mod tests {
             MetadataResolution::Resolved("/tmp/first-dir".to_string())
         );
         assert!(obs.pair_observed);
-        // 现有诊断契约不变。
+        // The existing diagnostic contract is unchanged.
         assert!(
             report
                 .diagnostics
                 .iter()
-                .any(|d| d.contains("不同 sessionId"))
+                .any(|d| d.contains("different sessionIds"))
         );
     }
 

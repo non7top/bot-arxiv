@@ -651,27 +651,27 @@ fn is_known_envelope_type(kind: &str) -> bool {
     )
 }
 
-/// 把行号序列格式化为中文定位列表；超过上限用"等 N 处"收口（bounded detail）。
+/// Formats line numbers as a locator list; beyond the limit it closes with "and more" (bounded detail).
 fn list_line_nos(nos: &[usize]) -> String {
     let mut out = String::new();
     let shown = nos.len().min(BAD_LINE_LIST_LIMIT);
     for (i, no) in nos[..shown].iter().enumerate() {
         if i > 0 {
-            out.push('、');
+            out.push_str(", ");
         }
         out.push_str(&no.to_string());
     }
     if nos.len() > shown {
-        out.push_str(&format!(" 等 {} 处", nos.len()));
+        out.push_str(&format!(" (and more, {} in total)", nos.len()));
     }
     out
 }
 
-/// 整源拒绝时的行号定位 + 修复方向（PRD R2.2）：绝不裸报 "no provider
-/// recognized"。
+/// Line-number locator + repair direction when the whole source is rejected (PRD R2.2): never a bare "no provider
+/// recognized".
 fn bad_lines_detail(bad_lines: &[usize]) -> String {
     format!(
-        "第 {} 行不是有效 JSON。请修复或删除这些行后重试（该文件应为每行一条 JSON 封套记录的 Codex rollout JSONL）",
+        "line(s) {} are not valid JSON. Fix or delete these lines and retry (the file should be a Codex rollout JSONL with one JSON envelope record per line)",
         list_line_nos(bad_lines)
     )
 }
@@ -698,14 +698,14 @@ impl ProviderAdapter for CodexAdapter {
     fn probe(&self, bytes: &[u8]) -> Result<ProbeResult, ProviderError> {
         let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
         let text: &str = &decoded;
-        // UTF-8 BOM（Windows 编辑器常见）不属于 JSON 语法：先剥离再逐行判定。
+        // A UTF-8 BOM (common from Windows editors) is not JSON syntax: strip it before judging line by line.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
         let mut matched = Vec::new();
         let mut unmatched = Vec::new();
 
-        // 取前若干非空行做判定，避免整体加载（RFC-0002 §7 bounded）；同时保留
-        // 原始行号，供容忍/拒绝路径给出"第 N 行"的准确定位。
+        // Take the first non-blank lines to judge (RFC-0002 section 7: bounded) and keep the original line
+        // numbers so the tolerate/reject paths can give an exact "line N" locator.
         let mut sample: Vec<(usize, &str)> = Vec::new();
         for (idx, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
@@ -719,7 +719,7 @@ impl ProviderAdapter for CodexAdapter {
 
         if sample.is_empty() {
             return Err(ProviderError::AmbiguousVariant(
-                "empty input: no non-blank lines to probe；请确认该文件不是空文件，且是 Codex CLI 的 rollout JSONL"
+                "empty input: no non-blank lines to probe; check that the file is not empty and is a Codex CLI rollout JSONL"
                     .into(),
             ));
         }
@@ -734,7 +734,7 @@ impl ProviderAdapter for CodexAdapter {
             match serde_json::from_str::<RawLine>(line) {
                 Ok(rec) => {
                     json_lines += 1;
-                    // Codex 封套的正信号：payload 存在 + type 属于已知集合。
+                    // Positive signal of a Codex envelope: payload present + type in the known set.
                     if rec.payload.is_some() && is_known_envelope_type(&rec.r#type) {
                         enveloped += 1;
                         if rec.timestamp.is_some() {
@@ -757,30 +757,30 @@ impl ProviderAdapter for CodexAdapter {
             }
         }
 
-        // 样本内少量未解析行（≤ 容忍度且至少有一行可解析）不是整源拒绝的理由：
-        // 降一档置信度继续——解析阶段会对这些行逐行跳过并给出诊断（PRD R2.1）。
-        // 超过容忍度，或一行都没解析出来（整文件是垃圾而非"带破损行的 rollout"）
-        // → 整源拒绝，错误携带行号定位与修复方向（PRD R2.2）。
+        // A few unparsed lines inside the sample (<= tolerance and at least one parseable line) are no reason to reject
+        // the whole source: continue with confidence lowered one level - the parse stage skips those lines one by one and
+        // reports diagnostics (PRD R2.1). Above the tolerance, or with no parsed line at all (the whole file is garbage
+        // rather than a "rollout with broken lines") -> reject the whole source; the error carries line locators and a repair direction (PRD R2.2).
         if !bad_lines.is_empty() {
             if bad_lines.len() > SAMPLE_BROKEN_TOLERANCE || json_lines == 0 {
                 return Err(ProviderError::AmbiguousVariant(format!(
-                    "not line-delimited JSON: {}/{} sampled lines parsed。{}",
+                    "not line-delimited JSON: {}/{} sampled lines parsed. {}",
                     json_lines,
                     sample.len(),
                     bad_lines_detail(&bad_lines)
                 )));
             }
             unmatched.push(format!(
-                "第 {} 行未解析——在样本容忍度内（≤{SAMPLE_BROKEN_TOLERANCE}），置信度降一档",
+                "line(s) {} did not parse - within the sample tolerance (<={SAMPLE_BROKEN_TOLERANCE}), confidence lowered by one level",
                 list_line_nos(&bad_lines)
             ));
         }
         matched.push(format!("{json_lines} sampled lines are valid JSON objects"));
 
-        // 无任何 Codex 封套结构 → 不是本 variant（可能是别的 JSONL，如 Claude Code）。
+        // No Codex envelope structure at all -> not this variant (possibly another JSONL, such as Claude Code).
         if enveloped == 0 {
             return Err(ProviderError::AmbiguousVariant(
-                "no Codex envelope records ({timestamp,type,payload}) found；该文件可能不是 Codex CLI 的 rollout JSONL，请确认来源文件"
+                "no Codex envelope records ({timestamp,type,payload}) found; the file may not be a Codex CLI rollout JSONL, check the source file"
                     .into(),
             ));
         }
@@ -811,7 +811,7 @@ impl ProviderAdapter for CodexAdapter {
             Confidence::High
         };
 
-        // 容忍路径：置信度降一档（Low 不再降——Ambiguous 是拒绝语义，本路径保持认领）。
+        // Tolerance path: confidence lowered one level (Low is not lowered further - Ambiguous means rejection, this path keeps the claim).
         if !bad_lines.is_empty() {
             confidence = match confidence {
                 Confidence::Confirmed => {
@@ -1089,10 +1089,10 @@ impl ProviderAdapter for CodexAdapter {
         // 多会话诊断（PRD R3.1）：单文件=单会话。同一文件出现多个不同 session id
         // 时不得静默折叠——报告数量与前若干 id，归属保持首个会话不变。
         if session_ids.len() > 1 {
-            // Resume metadata 的 typed 映射（ADR-0009）：Source 携带多个不同
-            // Session ID → fail closed——multi_session 置位，且不把首条 id 当
-            // 权威 Resume 声明（provider_session_id 置 Ambiguous）；目录保持
-            // 已观测 pair 值或 Missing，由上层按 multi_session 判定不可恢复。
+            // Typed mapping of Resume metadata (ADR-0009): a Source carrying several different
+            // Session IDs fails closed - multi_session is set and the first id is not taken as an
+            // authoritative Resume claim (provider_session_id is Ambiguous); the directory keeps the
+            // observed pair value or Missing, and the upper layer judges it non-resumable by multi_session.
             report.session_observation.multi_session = true;
             report.session_observation.provider_session_id = MetadataResolution::Ambiguous;
             let mut id_list = session_ids
@@ -1100,12 +1100,12 @@ impl ProviderAdapter for CodexAdapter {
                 .take(SESSION_ID_LIST_LIMIT)
                 .cloned()
                 .collect::<Vec<_>>()
-                .join("、");
+                .join(", ");
             if session_ids.len() > SESSION_ID_LIST_LIMIT {
-                id_list.push_str(" 等");
+                id_list.push_str(" and more");
             }
             report.diagnostics.push(format!(
-                "文件包含 {} 个不同 session id（{}）——单文件=单会话，全部消息归属首个会话 {}",
+                "the file contains {} different session ids ({}) - one file = one session, all messages belong to the first session {}",
                 session_ids.len(),
                 id_list,
                 session_ids[0]
@@ -1242,7 +1242,7 @@ mod tests {
 
     #[test]
     fn probe_tolerates_broken_line_within_tolerance() {
-        // 1 条非 JSON 行 ≤ 容忍度（3）：不整源拒绝，置信度降一档
+        // 1 non-JSON line <= tolerance (3): no whole-source rejection, confidence lowered by one level
         // （无破损时为 Confirmed → High），并保留 tolerance 证据（PRD R2.1）。
         let mut lines: Vec<&str> = SAMPLE.lines().collect();
         lines.insert(1, "this is not json");
@@ -1250,15 +1250,15 @@ mod tests {
         let r = CodexAdapter::new().probe(input.as_bytes()).unwrap();
         assert_eq!(r.confidence, Confidence::High);
         assert!(
-            r.unmatched_evidence.iter().any(|e| e.contains("容忍")),
-            "unmatched evidence 应说明容忍降档: {:?}",
+            r.unmatched_evidence.iter().any(|e| e.contains("tolerance")),
+            "unmatched evidence should explain the tolerance downgrade: {:?}",
             r.unmatched_evidence
         );
     }
 
     #[test]
     fn probe_tolerates_up_to_three_broken_lines() {
-        // 恰好 3 条破损行 + 至少一条可解析行 → 仍在容忍度内，不拒绝。
+        // Exactly 3 broken lines + at least one parseable line -> still within the tolerance, not rejected.
         let mut lines: Vec<&str> = SAMPLE.lines().collect();
         lines.insert(1, "bad one");
         lines.insert(1, "bad two");
@@ -1270,8 +1270,8 @@ mod tests {
 
     #[test]
     fn probe_rejects_broken_lines_beyond_tolerance_with_line_numbers() {
-        // 破损行数超过容忍度（4 > 3）：整源拒绝，错误携带"第 N 行"定位
-        // 与修复方向（PRD R2.2），绝不裸报。
+        // Broken-line count above the tolerance (4 > 3): whole-source rejection, the error carries a "line N" locator
+        // and a repair direction (PRD R2.2), never a bare error.
         let input = concat!(
             "bad one\n",
             "bad two\n",
@@ -1283,10 +1283,13 @@ mod tests {
         let ProviderError::AmbiguousVariant(msg) = &err else {
             panic!("expected AmbiguousVariant, got {err:?}");
         };
-        assert!(msg.contains("第 1、2、3、4 行"), "应列出破损行号: {msg}");
         assert!(
-            msg.contains("修复") && msg.contains("重试"),
-            "应给出修复方向: {msg}"
+            msg.contains("line(s) 1, 2, 3, 4"),
+            "the broken line numbers must be listed: {msg}"
+        );
+        assert!(
+            msg.contains("Fix") && msg.contains("retry"),
+            "the repair direction must be given: {msg}"
         );
     }
 
@@ -1307,12 +1310,15 @@ mod tests {
         let diag = report
             .diagnostics
             .iter()
-            .find(|d| d.contains("不同 session id"))
+            .find(|d| d.contains("different session ids"))
             .expect("must emit a multi-session diagnostic");
-        assert!(diag.contains('2'), "诊断应含会话数量: {diag}");
+        assert!(
+            diag.contains('2'),
+            "the diagnostic must contain the session count: {diag}"
+        );
         assert!(
             diag.contains("sess-first") && diag.contains("sess-second"),
-            "诊断应含会话 id: {diag}"
+            "the diagnostic must contain the session ids: {diag}"
         );
     }
 
@@ -1327,8 +1333,8 @@ mod tests {
             !report
                 .diagnostics
                 .iter()
-                .any(|d| d.contains("不同 session id")),
-            "单会话文件不得产生多会话诊断: {:?}",
+                .any(|d| d.contains("different session ids")),
+            "a single-session file must not produce a multi-session diagnostic: {:?}",
             report.diagnostics
         );
     }
@@ -1782,8 +1788,8 @@ mod tests {
             !report
                 .diagnostics
                 .iter()
-                .any(|d| d.contains("不同 session id")),
-            "重复相同 sid 不得产生多会话诊断: {:?}",
+                .any(|d| d.contains("different session ids")),
+            "a repeated identical sid must not produce a multi-session diagnostic: {:?}",
             report.diagnostics
         );
     }
@@ -1808,12 +1814,12 @@ mod tests {
             MetadataResolution::Resolved("/tmp/first-dir".to_string())
         );
         assert!(obs.pair_observed);
-        // 现有诊断契约不变。
+        // The existing diagnostic contract is unchanged.
         assert!(
             report
                 .diagnostics
                 .iter()
-                .any(|d| d.contains("不同 session id"))
+                .any(|d| d.contains("different session ids"))
         );
     }
 

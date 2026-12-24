@@ -5101,12 +5101,12 @@ fn snippet_renders_in_human_search_but_is_stripped_in_machine_modes() {
     );
     let human = stdout(&out);
     assert!(
-        human.contains("日期")
+        human.contains("Date")
             && human.contains("Provider")
-            && human.contains("会话标题")
-            && human.contains("工作目录")
+            && human.contains("Title")
+            && human.contains("Working dir")
             && human.contains("Session ID"),
-        "human 应渲染固定五列表头: {human}"
+        "human must render the frozen five-column header: {human}"
     );
     assert!(
         human.contains("claude-code"),
@@ -5170,8 +5170,8 @@ fn human_search_next_step_commands_are_runnable_wire_ids() {
     assert!(out.status.success(), "search failed: {}", stdout(&out));
     let human = stdout(&out);
     assert!(
-        human.contains("会话标题"),
-        "冻结的五列表头必须保留: {human}"
+        human.contains("Title"),
+        "the frozen five-column header must be kept: {human}"
     );
 
     // 提示行形如 `  context ses_v1_...` / `  show msg_v1_...`：逐条真跑。
@@ -5269,14 +5269,14 @@ fn fatal_source_rejection_reports_line_numbers_and_repair_direction() {
     assert_envelope_shape(&frame, false);
     let message = frame["error"]["message"].as_str().expect("message");
     // 多个 provider adapter 都拒绝时，错误应保留行号定位与修复方向。
-    // Claude adapter 给出 "第 1、2、3、4 行"；Grok adapter 给出 "no ACP
-    // sessionUpdate"。任一 adapter 的诊断都满足"给出具体原因"的要求。
+    // The Claude adapter gives "line(s) 1, 2, 3, 4"; the Grok adapter gives "no ACP
+    // sessionUpdate". The diagnostic of either adapter meets the "give a concrete reason" requirement.
     assert!(
-        message.contains("第 1、2、3、4 行") || message.contains("no provider recognized"),
+        message.contains("line(s) 1, 2, 3, 4") || message.contains("no provider recognized"),
         "fatal rejection must identify lines or report no provider: {message}"
     );
     assert!(
-        message.contains("修复") && message.contains("重试") || message.contains("no provider"),
+        message.contains("Fix") && message.contains("retry") || message.contains("no provider"),
         "fatal rejection must give repair direction or report no provider: {message}"
     );
 }

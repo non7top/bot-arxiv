@@ -176,12 +176,12 @@ pub fn run_cli() {
     }
 }
 
-/// 人类模式的错误渲染：报错行（保留稳定 code 前缀）+ 一行白话"下一步"指引
-/// （error catalog 的 `operator_action` 面向新手落地）。robot/json 模式保持
-/// 稳定 envelope，不受影响。
+/// Human-mode error rendering: the error line (keeps the stable code prefix) plus one plain-language
+/// "next step" line (the `operator_action` of the error catalog, written for newcomers). robot/json
+/// modes keep the stable envelope and are unaffected.
 fn render_human_error(err: &ProtocolError) {
     eprintln!("error [{}]: {}", err.code.as_str(), err.message);
-    eprintln!("下一步：{}", err.code.operator_action());
+    eprintln!("Next step: {}", err.code.operator_action());
 }
 
 /// Convert provider parse diagnostics into bounded public warnings. Diagnostics
@@ -223,7 +223,7 @@ fn extract_offline_flag(args: &[String]) -> bool {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if !a.starts_with('-') {
-            return false; // 已到命令名：之后的 token 不当 flag 解析
+            return false; // reached the command name: later tokens are not parsed as flags
         }
         if a == "--offline" {
             return true;
@@ -256,7 +256,7 @@ fn extract_request_id(args: &[String]) -> Result<Option<String>, String> {
     let mut seen: Option<String> = None;
     while let Some(a) = it.next() {
         if !a.starts_with('-') {
-            return Ok(seen); // 已到命令名：之后的 token 不当 flag 解析
+            return Ok(seen); // reached the command name: later tokens are not parsed as flags
         }
         if a == "--request-id" {
             let value = it.next().ok_or("--request-id requires a value")?;
@@ -304,7 +304,7 @@ fn command_name(args: &[String]) -> String {
             | "--provider" | "--since" | "--until" | "--repo" | "--session" | "--around"
             | "--tool-kind" | "--tool-name" | "--from" | "--to" | "--alias-ttl-days" | "--plan"
             | "--backup" => {
-                it.next(); // 消费其取值
+                it.next(); // consume its value
             }
             "--robot" | "--no-color" | "--help" | "-h" | "--version" | "-V" | "--discover"
             | "--prune" | "--offline" => {}
@@ -559,7 +559,7 @@ fn run(
             .as_deref()
             .map(|v| {
                 v.parse::<u16>()
-                    .map_err(|_| CliError::usage("--port 需要 0-65535 的整数"))
+                    .map_err(|_| CliError::usage("--port needs an integer in 0-65535"))
             })
             .transpose()?
             .unwrap_or(0);
@@ -623,7 +623,7 @@ fn hook_data(db: &str, rest: &[String], offline: bool) -> Result<serde_json::Val
         .as_deref()
         .map(|v| {
             v.parse::<u64>()
-                .map_err(|_| CliError::usage("--max-tokens 需要非负整数"))
+                .map_err(|_| CliError::usage("--max-tokens needs a non-negative integer"))
         })
         .transpose()?
         .unwrap_or(2000);
@@ -635,7 +635,7 @@ fn hook_data(db: &str, rest: &[String], offline: bool) -> Result<serde_json::Val
             .as_deref()
             .map(|v| {
                 v.parse::<u32>()
-                    .map_err(|_| CliError::usage("--decay-days 需要非负整数"))
+                    .map_err(|_| CliError::usage("--decay-days needs a non-negative integer"))
             })
             .transpose()?
             .unwrap_or(0),
@@ -1127,20 +1127,21 @@ fn platform_paths_impl() -> Result<serde_json::Value, CliError> {
 }
 
 /// 默认库文件名：落在 `config paths` 报告的 data 目录下。未给 `--db` 时这是
-/// 唯一使用的默认路径（B3：单一解析函数，不引入 env / 多级隐式 fallback 链）。
+/// The only default path (B3: one resolver, no env or multi-level implicit fallback chain).
 const DEFAULT_DB_FILE_NAME: &str = "asg.db";
 
-/// 解析本次调用使用的 store 路径（B3 单一解析函数）：显式 `--db <path>` 优先；
-/// 未给时取平台默认 data 目录下的 [`DEFAULT_DB_FILE_NAME`]，与 `config paths`
-/// 报告的是同一份平台路径实现。解析失败是用法错误，并给出可执行指引
-/// （显式 `--db <path>`）。
+/// Resolves the store path for this invocation (B3 single resolver): an explicit
+/// `--db <path>` wins; otherwise [`DEFAULT_DB_FILE_NAME`] under the platform
+/// default data directory, the same platform path implementation that
+/// `config paths` reports. Failure is a usage error with an actionable hint
+/// (pass `--db <path>` explicitly).
 fn resolve_store_path(explicit: Option<String>) -> Result<String, CliError> {
     if let Some(path) = explicit {
         return Ok(path);
     }
     let paths = platform_paths().map_err(|e| {
         CliError::usage(format!(
-            "{}；可显式传 `--db <path>` 指定库位置",
+            "{}; pass `--db <path>` to choose the database location",
             e.0.message
         ))
     })?;
@@ -1148,7 +1149,7 @@ fn resolve_store_path(explicit: Option<String>) -> Result<String, CliError> {
         .get("data")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| {
-            CliError::usage("无法解析平台默认数据目录；可显式传 `--db <path>` 指定库位置")
+            CliError::usage("cannot resolve the platform default data directory; pass `--db <path>` to choose the database location")
         })?;
     Ok(std::path::Path::new(data)
         .join(DEFAULT_DB_FILE_NAME)
@@ -1156,23 +1157,24 @@ fn resolve_store_path(explicit: Option<String>) -> Result<String, CliError> {
         .into_owned())
 }
 
-/// 顶层帮助文本。与 --version 一样走协议出口：裸 println! 会在下游提前关管道时
-/// panic（exit 101 + stderr 污染），违反 CONTRACT §6 的 EPIPE 静默 exit 0。
+/// Top-level help text. It goes through the protocol exit like --version: a bare
+/// println! panics when the downstream closes the pipe early (exit 101 plus
+/// stderr noise), which violates CONTRACT section 6 (EPIPE is a silent exit 0).
 fn help_text() -> String {
     format!(
         "{name} {version}
-AI coding-agent history search engine（本地 AI 编程会话历史搜索）。
+AI coding-agent history search engine.
 
-快速上手（五步闭环；默认库 = `config paths` 的 data 目录下的 asg.db，--db 可覆盖）:
-    1) agent-session-grep --version                确认二进制/版本可用
-    2) agent-session-grep config paths             查看默认数据位置（data 目录）
-    3) agent-session-grep providers                本机 provider 成熟度与可发现性
-    4) agent-session-grep sync --discover          显式同步：自动发现并索引 provider 会话
-    5) agent-session-grep search 关键词             搜索历史会话
-    agent-session-grep show <命中ID>               看一条命中的正文
-    agent-session-grep context <会话ID>            展开一个会话的上下文
-    agent-session-grep resume <会话ID>             预览恢复命令（dry-run；--yes 才执行）
-数据流：search 返回命中消息 → show <msg_id> 看正文 → context <ses_id> 看整个会话。
+Quick start (five steps; the default database is asg.db in the data directory shown by `config paths`, override with --db):
+    1) agent-session-grep --version                check that the binary runs and show its version
+    2) agent-session-grep config paths             show the default data location (data directory)
+    3) agent-session-grep providers                provider maturity and discoverability on this machine
+    4) agent-session-grep sync --discover          explicit sync: discover and index provider sessions
+    5) agent-session-grep search <keywords>        search past sessions
+    agent-session-grep show <hit-id>               show the text of one hit
+    agent-session-grep context <session-id>        expand the context of one session
+    agent-session-grep resume <session-id>         preview the resume command (dry-run; --yes executes)
+Data flow: search returns hit messages -> show <msg_id> shows the text -> context <ses_id> shows the whole session.
 
 USAGE:
     agent-session-grep [--db <path>] <COMMAND> [ARGS]
@@ -1180,92 +1182,92 @@ USAGE:
     agent-session-grep --help | --version
 
 COMMANDS:
-    ingest <file>          解析单个 transcript 文件并入库（只读源）
-    sync <file>...          原子扫描多个 transcript 文件；无变化时不生成新 generation
-    sync --discover          自动发现各 provider 数据根下的源并同步（jsonl/json/db；只读源）
+    ingest <file>          parse one transcript file into the store (source is read-only)
+    sync <file>...          atomically scan several transcript files; no new generation when nothing changed
+    sync --discover          discover sources under each provider data root and sync them (jsonl/json/db; sources are read-only)
     relocate --provider <id> --from <old-root> --to <new-root>
-                             预览一个显式安装迁移（默认只读；--apply 才提交）
-    index <id-fact> <text> 直接写入一条 catalog + 索引（切片期写入入口）
-    index rebuild          从权威 catalog 全量重投影 FTS 索引（维护命令）
-    index embeddings       从权威 catalog 构建语义向量索引（semantic/hybrid 检索前置）
-    index purge-activities 修剪孤儿工具活动行（无 catalog 消息的活动/悬空 claim；维护命令）
-    search <query>         全文检索，按相关性降序返回命中（支持分页/预算/过滤 flag）
-    handoff <query>        检索并为查询生成 handoff pack（原文证据 + 建议命令；dry-run）
-    get-message <msg-id>   返回命中消息及其同会话主线邻居（--session/--around）
-    get-session-resume <ses-id> 返回只读 Resume Metadata（Provider Session ID / Original Working Directory）
-    resume <ses-id>        预览恢复命令（默认 dry-run；--yes 才实际执行）
-    hook <event>           Claude Code Hook 集成（默认关闭；--enable 才注入历史）
-    get <wire-id>          按实体 id 取回原始 payload
-    show <wire-id>         按实体 id 取回并归一化展示（role/text 结构）
-    list [limit]           稳定排序列出 catalog 实体（默认 20；支持分页/预算 flag）
-    context <ses-id>       装配会话上下文：分支消息链 + 证据区间
-    status                 报告 catalog 实体总数
-    mcp                    启动 stdio MCP 服务（JSON-RPC 2.0；stdout 只输出 MCP frame）
-    tui                    交互式只读浏览（Preview；需要交互式终端）
-    serve                  启动 loopback HTTP 服务 + 嵌入式 Web UI（--port <n>；仅 loopback）
-    doctor                 环境自检（可选 --db 校验存储可打开）
-    providers              报告 Provider 成熟度、路线目标与逐字段能力
-    config paths           报告当前平台的 config/data/cache/logs 路径
-    model import|status    本地 embedding 模型缓存（永不联网；import 需 semantic-candle 构建）
+                             preview an explicit install migration (read-only by default; --apply commits)
+    index <id-fact> <text> write one catalog entry plus its index entry directly (slice-time entry point)
+    index rebuild          re-project the full FTS index from the authoritative catalog (maintenance)
+    index embeddings       build the semantic vector index from the authoritative catalog (prerequisite for semantic/hybrid search)
+    index purge-activities prune orphan tool-activity rows (activities with no catalog message, dangling claims; maintenance)
+    search <query>         full-text search, hits returned by descending relevance (supports paging, budget and filter flags)
+    handoff <query>        search and build a handoff pack for the query (original-text evidence plus suggested commands; dry-run)
+    get-message <msg-id>   return a hit message and its mainline neighbours in the same session (--session/--around)
+    get-session-resume <ses-id> return read-only Resume Metadata (Provider Session ID / Original Working Directory)
+    resume <ses-id>        preview the resume command (dry-run by default; --yes actually runs it)
+    hook <event>           Claude Code hook integration (off by default; --enable injects history)
+    get <wire-id>          fetch the raw payload by entity id
+    show <wire-id>         fetch by entity id and show it normalized (role/text shape)
+    list [limit]           list catalog entities in a stable order (default 20; supports paging and budget flags)
+    context <ses-id>       assemble session context: branch message chain plus evidence spans
+    status                 report the total catalog entity count
+    mcp                    start the stdio MCP server (JSON-RPC 2.0; stdout carries only MCP frames)
+    tui                    interactive read-only browser (Preview; needs an interactive terminal)
+    serve                  start the loopback HTTP server plus the embedded web UI (--port <n>; loopback only)
+    doctor                 environment self-check (optional --db checks that the store opens)
+    providers              report provider maturity, roadmap target and per-field capabilities
+    config paths           report the config/data/cache/logs paths of the current platform
+    model import|status    local embedding model cache (never touches the network; import needs a semantic-candle build)
 
 PAGINATION / BUDGET (search, list):
-    --cursor <token>       上一页 envelope `page.next_cursor` 的续读令牌
-    --max-items <n>        页大小上限（同时作为响应条目预算）
-    --max-bytes <n>        响应字节预算（最低 4096）
+    --cursor <token>       continuation token from `page.next_cursor` of the previous page envelope
+    --max-items <n>        page size limit (also the response item budget)
+    --max-bytes <n>        response byte budget (minimum 4096)
 
 RELOCATION:
     relocate --provider <id> --from <old-root> --to <new-root>
-                             只读生成迁移计划；不创建或修改 catalog、源文件或备份
+                             generate a migration plan read-only; creates or modifies no catalog, source file or backup
     relocate ... --apply --plan <opaque-plan> --backup <new-file>
-                             校验新鲜计划、备份 catalog 后原子提交位置映射
-    --alias-ttl-days <n>     退休位置兼容期（默认 90，范围 1..365）
+                             validate the fresh plan, back up the catalog, then atomically commit the location mapping
+    --alias-ttl-days <n>     retired-location compatibility period (default 90, range 1..365)
 
 FILTER (search):
-    --provider claude|claude-code|codex  限定 provider（可重复，多个取值按 OR 合并）
-    --since <time>         起始时间（含）；RFC3339/ISO-8601 绝对值或 1h/1d/1w 相对量
-    --until <time>         结束时间（不含）；语法同 --since
-    --repo <slug>          限定会话仓库（host/owner/name 三段 slug，逐字相等；
-                           与 status 的 repos 清单一致；无仓库身份的会话被排除）
-    --include-system       默认排除 system/developer 角色消息；加此旗标恢复
-    --group-by-session     按会话归并：每会话保留最高分命中并附 occurrences 计数
+    --provider claude|claude-code|codex  restrict to a provider (repeatable, values are OR-ed)
+    --since <time>         start time (inclusive); RFC3339/ISO-8601 absolute value or relative 1h/1d/1w
+    --until <time>         end time (exclusive); same syntax as --since
+    --repo <slug>          restrict to a session repository (three-part host/owner/name slug, exact match;
+                           same as the repos list in status; sessions without a repo identity are excluded)
+    --include-system       system/developer role messages are excluded by default; this flag restores them
+    --group-by-session     merge by session: keep the top-scoring hit per session plus an occurrences count
 
-FACETS (search，结构化过滤；默认不过滤，输出与旧版一致):
-    --main-only            只看主线消息（排除 sidechain）
-    --subagent-only        只看 subagent（sidechain）消息；与 --main-only 互斥
-    --include-sidechain    显式包含 sidechain（默认值；不与上述两者并用）
-    --tool-kind <kind>     只保留做过 file|command|web|query|unknown 工具调用的消息
-    --tool-name <name>     只保留用过该工具（逐字相等）的消息
+FACETS (search, structured filters; no filtering by default, output identical to older versions):
+    --main-only            mainline messages only (excludes sidechain)
+    --subagent-only        subagent (sidechain) messages only; mutually exclusive with --main-only
+    --include-sidechain    explicitly include sidechain (the default; not combinable with the two above)
+    --tool-kind <kind>     keep only messages that made a file|command|web|query|unknown tool call
+    --tool-name <name>     keep only messages that used this tool (exact match)
 
 GET MESSAGE:
-    --session <ses-id>     共享消息的所属会话；有歧义时必须指定
-    --around <n>           主线两侧各返回 n 条邻居（默认 0，仅锚点）
-    --max-items <n>        返回消息条数预算
-    --max-bytes <n>        响应字节预算（最低 4096）
+    --session <ses-id>     session that owns a shared message; required when ambiguous
+    --around <n>           return n neighbours on each side of the mainline (default 0, anchor only)
+    --max-items <n>        budget on the number of returned messages
+    --max-bytes <n>        response byte budget (minimum 4096)
 
 CONTEXT:
-    --policy mainline|full 分支策略（默认 mainline：排除 sidechain 沿 parent 链）
-    --level raw|talks|sessions 结构层级（默认 raw：纯消息链；talks 按用户消息分组；sessions 结构概览）
-    --max-messages <n>     消息条数预算
-    --max-bytes <n>        响应字节预算
+    --policy mainline|full branch policy (default mainline: excludes sidechain, follows the parent chain)
+    --level raw|talks|sessions structure level (default raw: plain message chain; talks groups by user message; sessions is a structural overview)
+    --max-messages <n>     budget on the number of messages
+    --max-bytes <n>        response byte budget
 
-GLOBAL（全局 flag 放在命令名之前；子命令 flag 如 --max-items 放在命令名之后）:
-    --db <path>            SQLite 数据存储路径；未给时用平台默认数据目录（config paths 的 data）下的 asg.db
-    --output human|json|jsonl  输出模式（默认 human：人类可读文本；json/jsonl 为协议 envelope）
-    --robot                等价 --output json，无颜色/进度（stdout 只输出协议）
-    --no-color             接受但无效果：human 输出本就不着色（供 NO_COLOR 习惯的调用方）
-    --request-id <id>      robot 调用方关联 id，原样回显于每个 frame（A-Za-z0-9._:- 计 1-128 字符）
-    --offline              拒绝任何需要联网的显式操作（fail-closed；当前所有命令本地执行，本 flag 是稳定显式模式，doctor/hook 会如实上报）
-    -h, --help             打印本帮助
-    -V, --version          打印版本
+GLOBAL (global flags go before the command name; subcommand flags such as --max-items go after it):
+    --db <path>            SQLite store path; when omitted, asg.db in the platform default data directory (the data entry of config paths)
+    --output human|json|jsonl  output mode (default human: human-readable text; json/jsonl are protocol envelopes)
+    --robot                same as --output json, without colour or progress (stdout carries only the protocol)
+    --no-color             accepted but has no effect: human output is never coloured (for callers that follow NO_COLOR)
+    --request-id <id>      correlation id for robot callers, echoed unchanged in every frame (1-128 characters of A-Za-z0-9._:-)
+    --offline              refuse any explicit operation that needs the network (fail-closed; every command currently runs locally, this flag is a stable explicit mode, doctor/hook report it faithfully)
+    -h, --help             print this help
+    -V, --version          print the version
 
-术语速记:
-    generation       第 N 次入库（数据每更新一次 +1）
-    cursor           翻页令牌（结果多于一页时用来取下一页）
-    wire-id          实体 ID（msg_v1_ 消息 / ses_v1_ 会话 / doc_v1_ 文档）
-    score            相关度分数（越高越相关，按分数降序排列）
+Glossary:
+    generation       the Nth ingest (+1 each time the data is updated)
+    cursor           paging token (used to fetch the next page when there is more than one)
+    wire-id          entity ID (msg_v1_ message / ses_v1_ session / doc_v1_ document)
+    score            relevance score (higher is more relevant, ordered by descending score)
 
 EXIT CODES:
-    0 成功；10 部分成功（预算截断，结果可用但不完整）；其余见 error catalog",
+    0 success; 10 partial success (budget truncation, result usable but incomplete); others: see the error catalog",
         name = env!("CARGO_PKG_NAME"),
         version = env!("CARGO_PKG_VERSION"),
     )
@@ -1362,170 +1364,170 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "model",
 ];
 
-/// 是否为已知子命令（用于子命令 `--help` 拦截与 unknown-subcommand 报错提示）。
+/// Whether this is a known subcommand (used to intercept subcommand `--help` and for the unknown-subcommand error hint).
 fn known_subcommand(cmd: &str) -> bool {
     KNOWN_SUBCOMMANDS.contains(&cmd)
 }
 
-/// 子命令级帮助文本：渲染该命令的签名、flag 与一个真实示例。由 help/version
-/// 提前拦截阶段（ADR-0006）在 `<cmd> --help|-h`（含 `index rebuild --help`）时
-/// 触发——顶层 --help 只给全局概览，子命令帮助给单命令的用法。
+/// Subcommand-level help text: renders the command's signature, flags and one real example.
+/// Triggered by the early help/version interception stage (ADR-0006) on `<cmd> --help|-h`
+/// (including `index rebuild --help`); top-level --help gives only the global overview.
 fn subcommand_help_text(cmd: &str) -> &'static str {
     match cmd {
         "search" => {
-            "search <query>：全文检索历史会话，按相关性降序返回命中。\n\
-                     示例：agent-session-grep --db <path> search 配置备份\n\
-                     flag（放子命令后）：--max-items <n> 页大小、--cursor <token> 翻页、--max-bytes <n> 预算；\n\
-                     过滤：--provider claude|claude-code|codex（可重复，OR）、--since/--until <RFC3339 或 1h|1d|1w>（半开区间 [since, until)）、\n\
-                     --repo <host/owner/name>（会话仓库 slug，逐字相等；与 status 的 repos 清单一致）；\n\
-                     检索模式：--mode lexical|semantic|hybrid（默认 lexical）。semantic/hybrid 需先跑 `index embeddings`；\n\
-                     默认向量化器是 fuzzy lexical vector（bigram-hash，模糊词法相似、非语义模型）；\n\
-                     semantic 候选在融合前按相似度下限过滤（低于下限的候选不占 top-k 名额）；\n\
-                     向量索引未就绪时结果标注 retrieval_mode=lexical_fallback 并给出 warning，绝不静默降级；\n\
-                     --include-system（默认排除 system/developer 角色消息）、--group-by-session（按会话归并并附 occurrences）；\n\
-                     结构化过滤：--main-only 只看主线（排除 sidechain）、--subagent-only 只看 subagent 消息、\n\
-                     --tool-kind file|command|web|query|unknown 只保留做过该种工具调用的消息、\n\
-                     --tool-name <名字> 只保留用过该工具（逐字相等）的消息（--main-only 与 --subagent-only 互斥）"
+            "search <query>: full-text search over past sessions, hits returned by descending relevance.\n\
+                     Example: agent-session-grep --db <path> search backup config\n\
+                     Flags (after the subcommand): --max-items <n> page size, --cursor <token> paging, --max-bytes <n> budget;\n\
+                     Filters: --provider claude|claude-code|codex (repeatable, OR), --since/--until <RFC3339 or 1h|1d|1w> (half-open interval [since, until)),\n\
+                     --repo <host/owner/name> (session repository slug, exact match; same as the repos list in status);\n\
+                     Search mode: --mode lexical|semantic|hybrid (default lexical). semantic/hybrid need `index embeddings` first;\n\
+                     the default vectorizer is a fuzzy lexical vector (bigram-hash, fuzzy lexical similarity, not a semantic model);\n\
+                     semantic candidates are filtered by a similarity floor before fusion (candidates below the floor do not take a top-k slot);\n\
+                     when the vector index is not ready the result is marked retrieval_mode=lexical_fallback with a warning, never a silent downgrade;\n\
+                     --include-system (system/developer role messages are excluded by default), --group-by-session (merge by session and attach occurrences);\n\
+                     Structured filters: --main-only mainline only (excludes sidechain), --subagent-only subagent messages only,\n\
+                     --tool-kind file|command|web|query|unknown keep only messages that made that kind of tool call,\n\
+                     --tool-name <name> keep only messages that used this tool (exact match) (--main-only and --subagent-only are mutually exclusive)"
         }
         "get-message" => {
-            "get-message <msg-id>：返回一个消息及其同会话主线邻居。\n\
-                          示例：agent-session-grep --db <path> get-message msg_v1_... --session ses_v1_... --around 2\n\
-                          flag：--session <ses-id>、--around <n>、--max-items <n>、--max-bytes <n>"
+            "get-message <msg-id>: return one message and its mainline neighbours in the same session.\n\
+                          Example: agent-session-grep --db <path> get-message msg_v1_... --session ses_v1_... --around 2\n\
+                          Flags: --session <ses-id>, --around <n>, --max-items <n>, --max-bytes <n>"
         }
         "handoff" => {
-            "handoff <query>：为查询生成 handoff pack（handoff-pack/v1）。\n\
-                     示例：agent-session-grep --db <path> handoff 配置备份\n\
-                     检索命中后组装：原文证据（evidence）与推断（inference）严格分栏；\n\
-                     deterministic 默认（无 LLM 调用）；dry-run——只输出 pack 与建议命令，不注入任何 agent。\n\
-                     flag：--max-evidence <n> 证据条数上限（默认 20）、--max-tokens <n> token 预算（默认 8000）、\n\
-                     --max-bytes <n> 序列化字节预算（默认 2000000）；截断时 exit 10"
+            "handoff <query>: build a handoff pack for the query (handoff-pack/v1).\n\
+                     Example: agent-session-grep --db <path> handoff backup config\n\
+                     Assembled after the search hits: original-text evidence and inference are kept strictly in separate sections;\n\
+                     deterministic by default (no LLM call); dry-run - it only prints the pack and suggested commands and injects nothing into any agent.\n\
+                     Flags: --max-evidence <n> evidence item limit (default 20), --max-tokens <n> token budget (default 8000),\n\
+                     --max-bytes <n> serialized byte budget (default 2000000); exit 10 when truncated"
         }
         "get" => {
-            "get <wire-id>：按实体 ID 取回原始 payload。\n\
-                  示例：agent-session-grep --db <path> get msg_v1_..."
+            "get <wire-id>: fetch the raw payload by entity ID.\n\
+                  Example: agent-session-grep --db <path> get msg_v1_..."
         }
         "get-session-resume" => {
-            "get-session-resume <ses-id>：返回一个会话的只读 Resume Metadata。\n\
-                  示例：agent-session-grep --db <path> get-session-resume ses_v1_...\n\
-                  固定字段（缺失为 null）：provider_session_id、original_working_directory；\n\
-                  不会生成/执行任何恢复命令，也不暴露 transcript 路径。"
+            "get-session-resume <ses-id>: return the read-only Resume Metadata of a session.\n\
+                  Example: agent-session-grep --db <path> get-session-resume ses_v1_...\n\
+                  Fixed fields (null when missing): provider_session_id, original_working_directory;\n\
+                  it never builds or runs a resume command and never exposes the transcript path."
         }
         "resume" => {
-            "resume <ses-id>：预览（默认）或执行会话的原地恢复。\n\
-                  示例：agent-session-grep --db <path> resume ses_v1_...\n\
-                  默认 dry-run——打印将执行的完整命令（provider/cwd/session id）并退出；\n\
-                  确认无误后加 --yes 才在原工作目录实际启动 provider 进程。\n\
-                  首次使用 resume 强制只预览一次（持久标记），--yes 从第二次起才生效；\n\
-                  未核验恢复命令的 provider 报 available:false，绝不编造命令。"
+            "resume <ses-id>: preview (the default) or run an in-place resume of a session.\n\
+                  Example: agent-session-grep --db <path> resume ses_v1_...\n\
+                  Dry-run by default - prints the full command that would run (provider/cwd/session id) and exits;\n\
+                  once it looks right, add --yes to actually start the provider process in the original working directory.\n\
+                  The first use of resume is forced to preview only once (a persistent marker); --yes takes effect from the second use;\n\
+                  a provider whose resume command is unverified reports available:false and never gets an invented command."
         }
         "hook" => {
-            "hook <session-start|user-prompt-submit>：Claude Code Hook 集成（默认关闭）。\n\
-                  示例：echo '{\"prompt\":\"数据库迁移\"}' | agent-session-grep --db <path> hook user-prompt-submit --enable\n\
-                  从 stdin 读 hook payload，检索历史后把 hookSpecificOutput 契约裸写到 stdout；\n\
-                  Claude Code 直接读 stdout 当协议，所以本命令不套 envelope（--robot/--output 无效），\n\
-                  不加 --enable 时 stdout 一个字节都不写（不注入任何历史）；运行事实走 stderr；\n\
-                  flag：--enable 启用注入、--max-tokens <n> 预算（默认 2000）；\n\
-                  --provider claude|claude-code|codex（可重复，OR 限定 provider）、--decay-days <n>（只注入最近 N 天）、\n\
-                  --repo <host/owner/name>（只注入该仓库的历史；与 search --repo 同语义）；\n\
-                  注入文本经跨边界脱敏（ADR-0009）；全局 --offline 时如实上报 offline 字段。"
+            "hook <session-start|user-prompt-submit>: Claude Code hook integration (off by default).\n\
+                  Example: echo '{\"prompt\":\"database migration\"}' | agent-session-grep --db <path> hook user-prompt-submit --enable\n\
+                  Reads the hook payload from stdin, searches history, and writes the hookSpecificOutput contract bare to stdout;\n\
+                  Claude Code reads stdout directly as the protocol, so this command has no envelope (--robot/--output have no effect),\n\
+                  without --enable stdout gets not a single byte (no history is injected); run facts go to stderr;\n\
+                  Flags: --enable turns injection on, --max-tokens <n> budget (default 2000);\n\
+                  --provider claude|claude-code|codex (repeatable, OR-restricts the provider), --decay-days <n> (inject only the last N days),\n\
+                  --repo <host/owner/name> (inject only the history of that repository; same meaning as search --repo);\n\
+                  injected text is redacted across the boundary (ADR-0009); with the global --offline the offline field is reported faithfully."
         }
         "show" => {
-            "show <wire-id>：按实体 ID 取回并展示（role/text/时间戳）。\n\
-                   示例：agent-session-grep --db <path> show msg_v1_...\n\
-                   从 search 命中或 show 输出里的 session 字段，可继续用 context 展开会话。"
+            "show <wire-id>: fetch by entity ID and show it (role/text/timestamp).\n\
+                   Example: agent-session-grep --db <path> show msg_v1_...\n\
+                   From the session field of a search hit or of show output you can continue with context to expand the session."
         }
         "list" => {
-            "list [limit]：按稳定序列出实体（默认 20）。\n\
-                   示例：agent-session-grep --db <path> list 50\n\
-                   flag（放子命令后）：--cursor <token> 翻页"
+            "list [limit]: list entities in a stable order (default 20).\n\
+                   Example: agent-session-grep --db <path> list 50\n\
+                   Flags (after the subcommand): --cursor <token> paging"
         }
         "context" => {
-            "context <ses-id>：装配一个会话的完整上下文（消息链 + 证据区间）。\n\
-                      示例：agent-session-grep --db <path> context ses_v1_...\n\
-                      flag：--policy mainline|full、--level raw|talks|sessions、--max-messages <n>、--max-bytes <n>"
+            "context <ses-id>: assemble the full context of a session (message chain + evidence spans).\n\
+                      Example: agent-session-grep --db <path> context ses_v1_...\n\
+                      Flags: --policy mainline|full, --level raw|talks|sessions, --max-messages <n>, --max-bytes <n>"
         }
         "status" => {
-            "status：报告当前库的实体总数与 generation。\n\
-                     示例：agent-session-grep --db <path> status"
+            "status: report the entity total and the generation of the current store.\n\
+                     Example: agent-session-grep --db <path> status"
         }
         "sync" => {
-            "sync <file>...：原子扫描一个或多个 transcript 文件入库；无变化不写库。\n\
-                   sync --discover：扫描已登记活动位置及 12 个默认 provider 数据根（~/.claude/projects、~/.codex/sessions 等，逐根登记扩展名 jsonl/json/db）下的源并同步。\n\
+            "sync <file>...: atomically scan one or more transcript files into the store; nothing is written when nothing changed.\n\
+                   sync --discover: scan the registered active locations and the 12 default provider data roots (~/.claude/projects, ~/.codex/sessions, etc.; each root registers its extensions jsonl/json/db) and sync the sources found.\n\
                    sync --discover --prune: as above, and also remove indexed sources that are no longer on disk. By default they are kept, because agents delete old transcripts on their own.\n\
-                   示例：agent-session-grep --db <path> --robot sync 会话.jsonl\n\
-                   示例：agent-session-grep --db <path> sync --discover\n\
-                   约束：单个 transcript 文件应只包含一个会话；检测到多个 sessionId 时仍归属首个会话，并在 warnings 报告。\n\
-                   提示：接受任何能被 provider 注册表识别的 transcript 文件（.jsonl / .json / .md / SQLite .db），不接受目录；--discover 会递归扫描 provider 数据根。"
+                   Example: agent-session-grep --db <path> --robot sync session.jsonl\n\
+                   Example: agent-session-grep --db <path> sync --discover\n\
+                   Constraint: a single transcript file should hold one session; when several sessionId values are found they still belong to the first session and are reported in warnings.\n\
+                   Note: accepts any transcript file the provider registry recognises (.jsonl / .json / .md / SQLite .db), not directories; --discover scans the provider data roots recursively."
         }
         "relocate" => {
-            "relocate --provider <id> --from <old-root> --to <new-root>：\n\
-                       默认只读生成显式安装迁移计划，不创建或修改 catalog、源文件或备份。\n\
-                       应用计划：追加 --apply --plan <opaque-plan> --backup <new-file>；\n\
-                       先由用户移动源目录；本命令只重连索引位置，不移动或改写源文件。\n\
-                       旧根按已存位置匹配（可以不存在）；新根必须是本机绝对路径。\n\
-                       --provider 接受 providers 中的规范 id 与 claude 别名。\n\
-                       计划有效期为 15 分钟；应用时必须沿用预览的映射和兼容期，备份文件必须尚不存在。\n\
-                       --alias-ttl-days <n> 可用于预览和应用（1..365，默认 90）；兼容期到期不影响原会话 ID 查询。\n\
-                       旧版 catalog 须先显式执行 index rebuild 升级；同一映射重复执行无变化。\n\
-                       仅 CLI 支持迁移；MCP/Web 保持只读。输出只含 opaque plan、计数与 generation。"
+            "relocate --provider <id> --from <old-root> --to <new-root>:\n\
+                       Read-only by default: generates an explicit install migration plan and creates or modifies no catalog, source file or backup.\n\
+                       To apply the plan, add --apply --plan <opaque-plan> --backup <new-file>;\n\
+                       the user moves the source directory first; this command only reconnects the index locations and never moves or rewrites source files.\n\
+                       The old root is matched against stored locations (it may no longer exist); the new root must be an absolute path on this machine.\n\
+                       --provider accepts the canonical ids from providers and the claude alias.\n\
+                       A plan is valid for 15 minutes; applying must reuse the previewed mapping and compatibility period, and the backup file must not exist yet.\n\
+                       --alias-ttl-days <n> works for both preview and apply (1..365, default 90); expiry of the compatibility period does not affect lookups by the original session ID.\n\
+                       An old catalog must first be upgraded with an explicit index rebuild; repeating the same mapping changes nothing.\n\
+                       Only the CLI supports migration; MCP/Web stay read-only. The output contains only the opaque plan, counts and the generation."
         }
         "ingest" => {
-            "ingest <file>：解析单个 transcript 文件入库（.jsonl / .json / .md / SQLite .db）。\n\
-                     示例：agent-session-grep --db <path> ingest 会话.jsonl\n\
-                     约束：单个 transcript 文件应只包含一个会话；检测到多个 sessionId 时仍归属首个会话，并输出诊断 warning。"
+            "ingest <file>: parse a single transcript file into the store (.jsonl / .json / .md / SQLite .db).\n\
+                     Example: agent-session-grep --db <path> ingest session.jsonl\n\
+                     Constraint: a single transcript file should hold one session; when several sessionId values are found they still belong to the first session and a diagnostic warning is printed."
         }
         "index" => {
-            "index <id-fact> <text>：写入一条 catalog + 索引。\n\
-                    index rebuild：从权威 catalog 重建全文（FTS）索引；\n\
-                    index embeddings：从权威 catalog 构建语义向量索引（semantic/hybrid 检索前置）。\n\
-                    默认构建用 fuzzy lexical vector（bigram-hash，模糊词法相似、非语义模型）；\n\
-                    `--features semantic-candle` + 已验证 E5 bundle 时改用真实 embedding 模型。\n\
-                   示例：agent-session-grep --db <path> --robot index rebuild"
+            "index <id-fact> <text>: write one catalog entry plus its index entry.\n\
+                    index rebuild: rebuild the full-text (FTS) index from the authoritative catalog;\n\
+                    index embeddings: build the semantic vector index from the authoritative catalog (prerequisite for semantic/hybrid search).\n\
+                    The default build uses a fuzzy lexical vector (bigram-hash, fuzzy lexical similarity, not a semantic model);\n\
+                    with `--features semantic-candle` and a verified E5 bundle a real embedding model is used instead.\n\
+                   Example: agent-session-grep --db <path> --robot index rebuild"
         }
         "doctor" => {
-            "doctor [--db <path>]：环境自检；带 --db 时校验存储可打开、报 schema。\n\
-                     示例：agent-session-grep --db <path> doctor"
+            "doctor [--db <path>]: environment self-check; with --db it checks that the store opens and reports the schema.\n\
+                     Example: agent-session-grep --db <path> doctor"
         }
         "mcp" => {
-            "mcp：启动 stdio MCP 服务（供 Claude Code 等 AI 宿主调用）。\n\
-                  示例：agent-session-grep --db <path> mcp"
+            "mcp: start the stdio MCP server (for AI hosts such as Claude Code).\n\
+                  Example: agent-session-grep --db <path> mcp"
         }
         "tui" => {
-            "tui：交互式只读浏览（Preview）。需要交互式终端。\n\
-                   tui --snapshot-json <query>：headless 结构投影（供 release 一致性 harness 跨入口比对）。\n\
-                   示例：agent-session-grep --db <path> tui"
+            "tui: interactive read-only browser (Preview). Needs an interactive terminal.\n\
+                   tui --snapshot-json <query>: headless structural projection (for the release consistency harness to compare across entry points).\n\
+                   Example: agent-session-grep --db <path> tui"
         }
         "serve" => {
-            "serve：启动 loopback HTTP 服务 + 嵌入式 Web UI（仅 127.0.0.1）。\n\
-                    每次启动生成随机 bearer token；浏览器打开终端打印的 URL（含 token）即可访问。\n\
-                    本 release 仅 loopback：--lan 为 capability_not_supported（绝不暴露局域网）。\n\
-                    flag：--port <n>（可选，默认 0 = 随机端口）。\n\
-                    示例：agent-session-grep --db <path> serve"
+            "serve: start the loopback HTTP server plus the embedded web UI (127.0.0.1 only).\n\
+                    A random bearer token is generated on every start; open the URL printed in the terminal (it contains the token) in a browser.\n\
+                    This release is loopback-only: --lan is capability_not_supported (the LAN is never exposed).\n\
+                    Flags: --port <n> (optional, default 0 = random port).\n\
+                    Example: agent-session-grep --db <path> serve"
         }
         "providers" => {
-            "providers：报告当前 Provider 能力矩阵（成熟度事实、路线目标与逐字段能力）。\n\
-                         示例：agent-session-grep --robot providers\n\
-                         数据来自唯一能力矩阵；deferred provider 的 maturity_target 为 null。"
+            "providers: report the current provider capability matrix (maturity facts, roadmap target and per-field capabilities).\n\
+                         Example: agent-session-grep --robot providers\n\
+                         The data comes from the single capability matrix; maturity_target is null for deferred providers."
         }
         "config" => {
-            "config paths：报告当前平台的 config/data/cache/logs 路径。\n\
-                     示例：agent-session-grep config paths"
+            "config paths: report the config/data/cache/logs paths of the current platform.\n\
+                     Example: agent-session-grep config paths"
         }
         "model" => {
-            "model import|status：本地 embedding 模型缓存管理（永不联网）。\n\
-                     model import --dir <bundle>  校验 SHA-256 后原子发布到 cache/models/...\n\
-                     model status                 报告默认 E5 bundle 是否已导入且校验通过；\n\
-                                                  无 bundle 时语义检索用 fuzzy lexical vector（bigram-hash，非语义模型）\n\
-                     需要 `--features semantic-candle` 构建的二进制才能 import；默认构建仅 status。\n\
-                     示例：agent-session-grep model status"
+            "model import|status: manage the local embedding model cache (never touches the network).\n\
+                     model import --dir <bundle>  verify SHA-256, then publish atomically to cache/models/...\n\
+                     model status                 report whether the default E5 bundle is imported and verified;\n\
+                                                  without a bundle semantic search uses the fuzzy lexical vector (bigram-hash, not a semantic model)\n\
+                     import needs a binary built with `--features semantic-candle`; the default build only has status.\n\
+                     Example: agent-session-grep model status"
         }
-        _ => "运行 agent-session-grep --help 查看完整命令列表。",
+        _ => "Run agent-session-grep --help for the full command list.",
     }
 }
 
-/// doctor：最小环境自检。报告版本；若给了 --db，尝试打开存储并报告 schema。
-/// `offline` 作为诊断字段原样上报（design D5）：`--offline` 是稳定显式模式，
-/// 当前没有任何命令需要联网，doctor 如实反映调用方声明的 offline 意图。
+/// doctor: minimal environment self-check. Reports the version; with --db it tries to open the store and report the schema.
+/// `offline` is reported unchanged as a diagnostic field (design D5): `--offline` is a stable explicit mode,
+/// no command currently needs the network, and doctor faithfully reflects the caller's declared offline intent.
 fn doctor(
     args: &[String],
     mode: protocol::OutputMode,
@@ -1533,7 +1535,7 @@ fn doctor(
     offline: bool,
 ) -> Result<protocol::Outcome, CliError> {
     let started = std::time::Instant::now();
-    // 多余位置参数是用法错误，不静默忽略（与其它子命令一致）。
+    // Extra positional arguments are a usage error, not silently ignored (same as the other subcommands).
     if bare_positionals(args).len() > 1 {
         return Err(CliError::usage("doctor takes no positional arguments"));
     }
@@ -1561,9 +1563,9 @@ fn doctor(
             "index_projection_expected": INDEX_PROJECTION_VERSION,
             "index_projection_version": null,
             "index_projection_stale": null,
-            // 新手会误以为 db: not-checked 是自检失败（10 角色体验测试缺陷）。
-            // 加一行白话提示，说明如何真正校验。
-            "hint": "未指定数据库：以上仅检查了环境。运行 doctor --db <path> 可校验数据库与 schema。",
+            // Newcomers read `db: not-checked` as a failed self-check.
+            // A plain-language hint explains how to really validate.
+            "hint": "No database specified: only the environment was checked. Run doctor --db <path> to validate the database and schema.",
         }),
         Some(path) => {
             // 读路径缺库 fail-closed（B3）：doctor 与常规读命令同一条可执行
@@ -1707,9 +1709,9 @@ fn extract_db_flag_impl(args: &[String], prefix_only: bool) -> Result<Option<Str
     while let Some(a) = it.next() {
         if !a.starts_with('-') {
             if prefix_only {
-                break; // 已到命令名：之后的 token 不当全局 flag 解析
+                break; // reached the command name: later tokens are not parsed as global flags
             }
-            continue; // doctor 的扫描：非 flag token 直接跳过
+            continue; // doctor scan: non-flag tokens are skipped
         }
         if a == "--db" {
             let value = it
@@ -1763,7 +1765,7 @@ fn parse_db_flag(args: &[String]) -> Result<(String, Vec<String>), CliError> {
         }
         match a.as_str() {
             "--db" | "--output" | "--request-id" => {
-                it.next(); // 消费其取值（--db 取值已由 extract_db_flag 校验）
+                it.next(); // consume its value (the --db value was already validated by extract_db_flag)
             }
             "--robot" | "--no-color" | "--help" | "-h" | "--version" | "-V" | "--discover"
             | "--prune" | "--offline" => {}
@@ -1775,22 +1777,23 @@ fn parse_db_flag(args: &[String]) -> Result<(String, Vec<String>), CliError> {
     }
     let db = match db {
         Some(db) => db,
-        // 未给 --db：已知数据子命令走单一默认路径解析（[`resolve_store_path`]）；
-        // 没有命令、或首个位置参数不是已知子命令时仍是用法错误——否则命令名
-        // 拼写错误会被默认路径的"缺库"提示伪装成"数据库不存在"。
+        // No --db: known data subcommands use the single default path resolver ([`resolve_store_path`]);
+        // with no command, or a first positional that is not a known subcommand, it stays a usage error -
+        // otherwise a mistyped command name would be disguised by the default path's "missing database"
+        // hint as "database does not exist".
         None => match rest.first().map(String::as_str) {
             Some(cmd) if known_subcommand(cmd) => resolve_store_path(None)?,
             Some(other) => {
                 return Err(CliError::usage(format!(
-                    "unknown subcommand: {other}（可用命令：{}；运行 --help 查看完整用法）。\
-                     数据命令默认使用 `config paths` 的 data 目录下的 asg.db，可用 --db <path> 显式指定。",
-                    KNOWN_SUBCOMMANDS.join("、")
+                    "unknown subcommand: {other} (available commands: {}; run --help for full usage). \
+                     Data commands use asg.db in the data directory shown by `config paths` by default; pass --db <path> to choose another.",
+                    KNOWN_SUBCOMMANDS.join(", ")
                 )));
             }
             None => {
                 return Err(CliError::usage(
-                    "missing subcommand（运行 --help 查看可用命令）。\
-                     数据命令默认使用 `config paths` 的 data 目录下的 asg.db，可用 --db <path> 显式指定。",
+                    "missing subcommand (run --help for the available commands). \
+                     Data commands use asg.db in the data directory shown by `config paths` by default; pass --db <path> to choose another.",
                 ));
             }
         },
@@ -1798,15 +1801,16 @@ fn parse_db_flag(args: &[String]) -> Result<(String, Vec<String>), CliError> {
     Ok((db, rest))
 }
 
-/// 读命令遇到"库还不存在"的 fail-closed 错误（B3）：只读打开绝不创建文件，也不
-/// 伪装成空结果；错误里附一条准确、可直接复制执行的显式 sync 指令（写命令才会
-/// 建库）。`sync --discover` 在没有任何可发现源时会再提示如何显式指定源文件。
+/// Fail-closed error when a read command meets a store that does not exist yet (B3): opening
+/// read-only never creates a file and never pretends to return an empty result; the error carries
+/// an exact, copy-pasteable explicit sync command (only write commands create the store).
+/// `sync --discover` with no discoverable source later explains how to name source files explicitly.
 fn missing_catalog_error(db: &str) -> CliError {
     CliError(ProtocolError::new(
         CanonicalCode::CatalogError,
         format!(
-            "catalog 不存在：{db}（读命令不会创建数据库，也不返回空结果）。\
-             先建立索引：`agent-session-grep --db {db} sync --discover`"
+            "catalog does not exist: {db} (read commands do not create the database and do not return empty results). \
+             Build the index first: `agent-session-grep --db {db} sync --discover`"
         ),
     ))
 }
@@ -1825,7 +1829,7 @@ fn bare_positionals(args: &[String]) -> Vec<String> {
             | "--max-messages" | "--max-evidence" | "--max-tokens" | "--policy" | "--level"
             | "--provider" | "--since" | "--until" | "--session" | "--around" | "--tool-kind"
             | "--tool-name" | "--from" | "--to" | "--alias-ttl-days" | "--plan" | "--backup" => {
-                it.next(); // 消费其取值
+                it.next(); // consume its value
             }
             "--robot" | "--no-color" | "--help" | "-h" | "--version" | "-V" | "--discover"
             | "--prune" | "--offline" => {}
@@ -2130,7 +2134,7 @@ fn dispatch(
                 // 静默忽略，否则拼写错误会伪装成成功的空发现。
                 if args.len() > 1 {
                     return Err(CliError::usage(
-                        "sync --discover 不接受路径或额外 flag；路径由 provider 数据根自动发现",
+                        "sync --discover accepts no paths or extra flags; paths are discovered from the provider data roots",
                     ));
                 }
                 sync_discover(
@@ -2348,7 +2352,7 @@ fn dispatch(
                 .as_deref()
                 .map(|v| {
                     v.parse::<usize>()
-                        .map_err(|_| CliError::usage("--max-evidence 需要正整数"))
+                        .map_err(|_| CliError::usage("--max-evidence needs a positive integer"))
                 })
                 .transpose()?
                 .unwrap_or(20);
@@ -2356,7 +2360,7 @@ fn dispatch(
                 .as_deref()
                 .map(|v| {
                     v.parse::<usize>()
-                        .map_err(|_| CliError::usage("--max-tokens 需要正整数"))
+                        .map_err(|_| CliError::usage("--max-tokens needs a positive integer"))
                 })
                 .transpose()?
                 .unwrap_or(8000);
@@ -2364,7 +2368,7 @@ fn dispatch(
                 .as_deref()
                 .map(|v| {
                     v.parse::<usize>()
-                        .map_err(|_| CliError::usage("--max-bytes 需要正整数"))
+                        .map_err(|_| CliError::usage("--max-bytes needs a positive integer"))
                 })
                 .transpose()?
                 .unwrap_or(2_000_000);
@@ -2568,14 +2572,14 @@ fn dispatch(
                         if confirmed {
                             data["first_run_preview"] = serde_json::json!(true);
                             warnings.push(
-                                "首次使用 resume：已强制预览未执行。再次运行 resume --yes <session-id> 确认后才会真正执行。"
+                                "First use of resume: preview was forced and nothing was run. Run resume --yes <session-id> again to confirm and actually execute."
                                     .to_string(),
                             );
                         }
                     }
                     Err(error) => {
                         warnings.push(format!(
-                            "resume: 首次预览标记写入失败（将继续强制预览）：{error}"
+                            "resume: failed to write the first-preview marker (the preview will stay forced): {error}"
                         ));
                     }
                 }
@@ -2591,7 +2595,7 @@ fn dispatch(
                 execute_resume(&preview.descriptor)?;
                 data["executed"] = serde_json::json!(true);
             } else {
-                warnings.push("dry-run：未执行。确认命令无误后加 --yes 实际恢复会话。".to_string());
+                warnings.push("dry-run: nothing was run. Once the command looks right, add --yes to actually resume the session.".to_string());
             }
             Ok((
                 "resume",
@@ -2690,8 +2694,8 @@ fn dispatch(
             Ok(("status", outcome, data, page, warnings))
         }
         other => Err(CliError::usage(format!(
-            "unknown subcommand: {other}（可用命令：{}；运行 --help 查看完整用法）",
-            KNOWN_SUBCOMMANDS.join("、")
+            "unknown subcommand: {other} (available commands: {}; run --help for full usage)",
+            KNOWN_SUBCOMMANDS.join(", ")
         ))),
     }
 }
@@ -3058,7 +3062,7 @@ fn build_embeddings(store: &SqliteStore) -> Result<(serde_json::Value, Vec<Strin
         fn warning(&self) -> Option<String> {
             match self {
                 Self::Bigram(_) => Some(
-                    "当前向量化器是 fuzzy lexical vector（bigram-hash，模糊词法相似、非语义模型）；semantic/hybrid 因此仅供实验，lexical 仍是默认。"
+                    "The current vectorizer is a fuzzy lexical vector (bigram-hash, fuzzy lexical similarity, not a semantic model); semantic/hybrid are therefore experimental only and lexical stays the default."
                         .to_string(),
                 ),
                 #[cfg(feature = "semantic-candle")]
@@ -4038,9 +4042,9 @@ fn sync_discover(
                 "generation": generation,
             }),
             vec![format!(
-                "未发现任何可自动索引的 provider 源（数据根不存在或为空）；请显式指定源文件：\
-                 `agent-session-grep --db {db} sync <file>...`（环境变量 HOME/USERPROFILE 下的\
-                 数据根不存在时 discover 不会猜测路径）"
+                "No provider source that can be indexed automatically was found (the data roots do not exist or are empty); name the source files explicitly: \
+                 `agent-session-grep --db {db} sync <file>...` (discover does not guess paths \
+                 when the data roots under HOME/USERPROFILE do not exist)"
             )],
         )
     } else {
@@ -4809,8 +4813,8 @@ fn sync_files(
     for path in paths {
         if std::path::Path::new(path).is_dir() {
             return Err(CliError::usage(
-                "sync 接受一个或多个 transcript 文件，不接受目录；\
-                 需要同步整个目录时，请用你的 shell 展开文件列表，把文件逐个传给 sync",
+                "sync accepts one or more transcript files, not directories; \
+                 to sync a whole directory, expand the file list with your shell and pass the files to sync one by one",
             ));
         }
     }

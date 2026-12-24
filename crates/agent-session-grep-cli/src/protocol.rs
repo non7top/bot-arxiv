@@ -99,7 +99,7 @@ impl CanonicalCode {
         }
     }
 
-    /// CLI exit code，必须与 Robot v1 error catalog 保持一致。
+    /// CLI exit code; must stay consistent with the Robot v1 error catalog.
     pub fn exit_code(self) -> i32 {
         match self {
             CanonicalCode::InvalidRequest
@@ -116,7 +116,7 @@ impl CanonicalCode {
         }
     }
 
-    /// 是否值得重试（writer_busy 等瞬态错误为 true）。
+    /// Whether a retry is worthwhile (true for transient errors such as writer_busy).
     pub fn retryable(self) -> bool {
         matches!(
             self,
@@ -124,39 +124,53 @@ impl CanonicalCode {
         )
     }
 
-    /// 人类可读的"下一步怎么办"指引。与 `schemas/robot/v1/error-catalog.json` 的
-    /// `operator_action` 对齐（逐 code 独立映射，禁止合并分组——错误语义互不相同），
-    /// 但写成对不读源码的新手也能执行的步骤；human 模式渲染错误时追加到报错行之后
-    /// （robot/json 模式保持稳定 code，指引留给调用方）。
+    /// Human-readable "what to do next" guidance. Aligned with the `operator_action` of
+    /// `schemas/robot/v1/error-catalog.json` (one independent mapping per code, grouping is forbidden because
+    /// the error semantics differ), but written as steps a newcomer who has not read the source can follow;
+    /// in human mode it is appended after the error line (robot/json modes keep the stable code and leave the guidance to the caller).
     pub fn operator_action(self) -> &'static str {
         match self {
-            CanonicalCode::InvalidRequest => "检查命令与参数写法，运行 --help 查看完整用法",
-            CanonicalCode::NotFound => "确认实体 ID 是否正确（运行 list 可浏览可用实体）",
-            CanonicalCode::SourceIo => "确认源文件路径存在且可读",
+            CanonicalCode::InvalidRequest => {
+                "Check the command and argument syntax; run --help for full usage"
+            }
+            CanonicalCode::NotFound => {
+                "Check that the entity ID is correct (run list to browse the available entities)"
+            }
+            CanonicalCode::SourceIo => "Check that the source file path exists and is readable",
             CanonicalCode::SourceChanged => {
-                "源文件正在被写入（例如 Claude Code 正在记录当前会话），稍等后重试"
+                "The source file is being written (for example Claude Code is recording the current session); wait a moment and retry"
             }
-            CanonicalCode::SnapshotFailed => "快照校验失败：检查源文件元数据与文件系统健康状态",
+            CanonicalCode::SnapshotFailed => {
+                "Snapshot verification failed: check the source file metadata and the filesystem health"
+            }
             CanonicalCode::CatalogError => {
-                "先运行 doctor --db <path> 自检。若 doctor 正常，说明这不是打开失败而是\
-                 一次被拒绝的写入（例如同一条消息在不同源上投影冲突）：用 \
-                 ASG_DEBUG_ERRORS=1 重跑同一命令查看被掩码的原因，并按 \
-                 docs/operations/rebuild-and-migration-runbook.md 处理"
+                "Run doctor --db <path> first. If doctor is fine, this was not an open failure but a \
+                 rejected write (for example the same message projects differently from different sources): \
+                 rerun the same command with ASG_DEBUG_ERRORS=1 to see the masked reason, and follow \
+                 docs/operations/rebuild-and-migration-runbook.md"
             }
-            CanonicalCode::ProviderError => "该文件不是可识别的 transcript 格式，或文件已被破坏",
+            CanonicalCode::ProviderError => {
+                "The file is not a recognised transcript format, or the file is damaged"
+            }
             CanonicalCode::CapabilityNotSupported => {
-                "该能力当前不可用：--offline 下拒绝需要联网的操作，或该 provider 未声明此能力"
+                "This capability is currently unavailable: operations that need the network are refused under --offline, or the provider does not declare this capability"
             }
             CanonicalCode::WriterBusy => {
-                "另一个进程正在写入数据库，等待其结束（或结束残留的 agent-session-grep 进程）后重试"
+                "Another process is writing to the database; wait for it to finish (or end any leftover agent-session-grep process) and retry"
             }
             CanonicalCode::SchemaIncompatible => {
-                "数据库版本与当前程序不兼容：升级程序，或对旧库重新执行完整同步"
+                "The database version is incompatible with this program: upgrade the program, or run a full sync again on the old database"
             }
-            CanonicalCode::CursorInvalid => "游标无效：丢弃该游标，从第一页重新执行查询",
-            CanonicalCode::CursorExpired => "游标已过期：重新执行查询以获得新的游标",
-            CanonicalCode::GenerationMismatch => "索引已推进：请从第一页重新执行查询",
-            CanonicalCode::Internal => "内部错误：请记录完整输出并反馈",
+            CanonicalCode::CursorInvalid => {
+                "The cursor is invalid: discard it and rerun the query from the first page"
+            }
+            CanonicalCode::CursorExpired => {
+                "The cursor has expired: rerun the query to get a new cursor"
+            }
+            CanonicalCode::GenerationMismatch => {
+                "The index has advanced: rerun the query from the first page"
+            }
+            CanonicalCode::Internal => "Internal error: record the full output and report it",
         }
     }
 }
@@ -239,12 +253,12 @@ impl From<AppError> for ProtocolError {
 
 impl From<ProviderError> for ProtocolError {
     fn from(error: ProviderError) -> Self {
-        // R4.3 同款纪律：`Io` 变体携带 OS 层原始错误文本（Windows 上可能包含
-        // 真实绝对 transcript 路径），绝不进入用户可见 message。其余变体是
-        // adapter 的静态文案或有界数值，保持原样。原始细节仅在
-        // ASG_DEBUG_ERRORS=1 时写 stderr（永不进 stdout envelope）。
+        // Same discipline as R4.3: the `Io` variant carries the raw OS-level error text (on Windows it may contain
+        // a real absolute transcript path) and never enters the user-visible message. The other variants are
+        // static adapter wording or bounded numbers and stay as-is. The raw detail is written to stderr only
+        // under ASG_DEBUG_ERRORS=1 (never into the stdout envelope).
         let message = match &error {
-            ProviderError::Io(_) => "提供方源文件读取失败".to_string(),
+            ProviderError::Io(_) => "Failed to read the provider source file".to_string(),
             _ => error.to_string(),
         };
         if std::env::var_os("ASG_DEBUG_ERRORS").is_some() {
@@ -297,16 +311,16 @@ impl ProtocolError {
 impl From<PortError> for ProtocolError {
     fn from(e: PortError) -> Self {
         let code = port_error_code(&e);
-        // R4.3：Backend、SourceIo 携带后端/文件系统原始细节，绝不进入用户可见
-        // message（其中 SourceIo 可能包含绝对 transcript 路径）。其余变体已验证
-        // 不携带路径/ID（静态文案或数值），保持原样。
+        // R4.3: Backend and SourceIo carry raw backend/filesystem detail and never enter the user-visible
+        // message (SourceIo may contain an absolute transcript path). The other variants are verified to
+        // carry no path/ID (static wording or numbers) and stay as-is.
         let message = match &e {
-            PortError::Backend(_) => "数据库内部错误".to_string(),
-            PortError::SourceIo(_) => "源文件无法读取".to_string(),
+            PortError::Backend(_) => "Internal database error".to_string(),
+            PortError::SourceIo(_) => "The source file could not be read".to_string(),
             _ => e.to_string(),
         };
-        // 掩码后原始细节即丢失，`catalog_error` 在现场无从诊断。ASG_DEBUG_ERRORS=1
-        // 时把细节写 stderr（永不进 stdout envelope，不影响协议契约）。
+        // Once masked the raw detail is lost and a `catalog_error` cannot be diagnosed on site. Under ASG_DEBUG_ERRORS=1
+        // the detail goes to stderr (never into the stdout envelope, so the protocol contract is unaffected).
         if std::env::var_os("ASG_DEBUG_ERRORS").is_some() {
             eprintln!("debug [{}]: {e}", code.as_str());
         }
@@ -330,7 +344,7 @@ pub fn parse_output_mode(args: &[String]) -> Result<OutputMode, String> {
     let mut chosen: Option<OutputMode> = None;
     while let Some(a) = it.next() {
         if !a.starts_with('-') {
-            break; // 第一个位置参数（命令名）之后的 token 不当 flag 解析
+            break; // tokens after the first positional argument (the command name) are not parsed as flags
         }
         match a.as_str() {
             "--robot" => {
@@ -589,36 +603,36 @@ mod tests {
         // catalog cursor_invalid: "Discard the cursor and rerun the query from the start."
         let invalid = CanonicalCode::CursorInvalid.operator_action();
         assert!(
-            invalid.contains("丢弃") && invalid.contains("重新"),
+            invalid.contains("discard") && invalid.contains("rerun"),
             "{invalid}"
         );
         assert!(
             !invalid.contains("--help"),
-            "cursor_invalid 不得把用户引向 --help: {invalid}"
+            "cursor_invalid must not send the user to --help: {invalid}"
         );
 
         // catalog cursor_expired: "Rerun the query to obtain a fresh cursor."
         let expired = CanonicalCode::CursorExpired.operator_action();
-        assert!(expired.contains("重新执行查询"), "{expired}");
+        assert!(expired.contains("rerun the query"), "{expired}");
 
-        // catalog snapshot_failed: "Inspect source metadata and filesystem health."（非重试）
+        // catalog snapshot_failed: "Inspect source metadata and filesystem health." (not retryable)
         let snapshot = CanonicalCode::SnapshotFailed.operator_action();
         assert!(
-            snapshot.contains("文件系统") || snapshot.contains("源文件"),
+            snapshot.contains("filesystem") || snapshot.contains("source file"),
             "{snapshot}"
         );
         assert!(
-            !snapshot.contains("重试"),
-            "snapshot_failed 不可重试: {snapshot}"
+            !snapshot.contains("retry"),
+            "snapshot_failed is not retryable: {snapshot}"
         );
 
         // catalog generation_mismatch: "The index advanced; rerun the query against the
-        // new generation."（不是 schema 不兼容）
+        // new generation." (not a schema incompatibility)
         let generation = CanonicalCode::GenerationMismatch.operator_action();
-        assert!(generation.contains("重新执行查询"), "{generation}");
+        assert!(generation.contains("rerun the query"), "{generation}");
         assert!(
-            !generation.contains("升级") && !generation.contains("不兼容"),
-            "generation_mismatch 不是 schema 不兼容: {generation}"
+            !generation.contains("upgrade") && !generation.contains("incompatible"),
+            "generation_mismatch is not a schema incompatibility: {generation}"
         );
     }
 
@@ -637,7 +651,7 @@ mod tests {
         let e: ProtocolError =
             PortError::SourceIo("cannot open C:/Users/secret/transcript.jsonl".into()).into();
         assert_eq!(e.code, CanonicalCode::SourceIo);
-        assert_eq!(e.message, "源文件无法读取");
+        assert_eq!(e.message, "The source file could not be read");
         assert!(!e.message.contains("secret"));
 
         let e: ProtocolError = PortError::SchemaIncompatible("newer schema".into()).into();
@@ -649,20 +663,20 @@ mod tests {
         let e: ProtocolError =
             PortError::SourceIo("cannot open C:/Users/secret/transcript.jsonl".into()).into();
         assert_eq!(e.code, CanonicalCode::SourceIo);
-        assert_eq!(e.message, "源文件无法读取");
+        assert_eq!(e.message, "The source file could not be read");
         assert!(!e.message.contains("secret"));
         assert!(!e.message.contains("transcript.jsonl"));
     }
 
     #[test]
     fn provider_io_error_masks_source_path_in_message() {
-        // ProviderError::Io 携带 OS 层原始文本：Windows 上可能包含真实绝对
-        // transcript 路径。与 PortError::SourceIo 同一掩码纪律（R4.3）。
+        // ProviderError::Io carries the raw OS-level text: on Windows it may contain a real absolute
+        // transcript path. Same masking discipline as PortError::SourceIo (R4.3).
         let e: ProtocolError =
             ProviderError::Io("cannot open C:/Users/secret/transcript.jsonl (os error 2)".into())
                 .into();
         assert_eq!(e.code, CanonicalCode::ProviderError);
-        assert_eq!(e.message, "提供方源文件读取失败");
+        assert_eq!(e.message, "Failed to read the provider source file");
         assert!(!e.message.contains("secret"));
         assert!(!e.message.contains("transcript.jsonl"));
     }
@@ -685,10 +699,10 @@ mod tests {
 
     #[test]
     fn backend_port_error_is_masked_in_message() {
-        // R4.3：Backend 原始细节（rusqlite/FTS parser 等）不得进入用户可见 message。
+        // R4.3: raw Backend detail (rusqlite/FTS parser etc.) must not enter the user-visible message.
         let e: ProtocolError = PortError::Backend("unterminated string".into()).into();
         assert_eq!(e.code, CanonicalCode::CatalogError);
-        assert_eq!(e.message, "数据库内部错误");
+        assert_eq!(e.message, "Internal database error");
         assert!(!e.message.contains("unterminated"));
         assert!(!e.message.contains("backend failure"));
     }
