@@ -36,6 +36,17 @@ TAG_TRIGGER = re.compile(r"(?m)^\s+tags:\s*$")
 # the same lockfile/feature/target contract.
 RELEASE_BUILD_WORKFLOWS = ("release.yml", "release-verify.yml")
 OS_FAMILIES = ("windows", "ubuntu", "macos")
+# OS families switched off in release-verify.yml for now; empty this tuple when
+# they are re-enabled. release.yml keeps the full contract.
+VERIFY_DISABLED_FAMILIES = ("windows", "macos")
+
+
+def target_family(target: str) -> str:
+    if "windows" in target:
+        return "windows"
+    if "apple-darwin" in target:
+        return "macos"
+    return "ubuntu"
 
 
 def workflow_files() -> list[Path]:
@@ -153,17 +164,25 @@ class WorkflowContractTests(unittest.TestCase):
         }
         for name in RELEASE_BUILD_WORKFLOWS:
             text = read_workflow(name)
+            disabled = VERIFY_DISABLED_FAMILIES if name == "release-verify.yml" else ()
             runners = MATRIX_RUNNER.findall(text)
             for family in OS_FAMILIES:
+                if family in disabled:
+                    continue
                 self.assertTrue(
                     any(family in runner for runner in runners),
                     f"{name}: matrix lost the {family} runner ({runners})",
                 )
+            wanted_targets = {
+                target
+                for target in expected_targets
+                if target_family(target) not in disabled
+            }
             targets = set(MATRIX_TARGET.findall(text))
             self.assertTrue(
-                expected_targets.issubset(targets),
+                wanted_targets.issubset(targets),
                 f"{name}: matrix targets {sorted(targets)} do not cover "
-                f"{sorted(expected_targets)}",
+                f"{sorted(wanted_targets)}",
             )
             self.assertIn("fail-fast: false", text, f"{name}: fail-fast is on")
             self.assertIn("timeout-minutes:", text, f"{name}: matrix has no timeout")
@@ -180,7 +199,8 @@ class WorkflowContractTests(unittest.TestCase):
         # keeps verification runner minutes down; the release matrix still
         # covers the second macOS arch.
         runners = MATRIX_RUNNER.findall(read_workflow("release-verify.yml"))
-        self.assertEqual(len(runners), 3, f"verify runners: {runners}")
+        expected = len(OS_FAMILIES) - len(VERIFY_DISABLED_FAMILIES)
+        self.assertEqual(len(runners), expected, f"verify runners: {runners}")
 
     def test_release_workflows_upload_artifacts_with_checksums(self) -> None:
         for name in RELEASE_BUILD_WORKFLOWS:

@@ -117,7 +117,11 @@ fn sqlite_snapshot(path: &Path) -> PortResult<tempfile::TempPath> {
         .map_err(backend)?
         .into_temp_path();
     source
-        .backup(rusqlite::MAIN_DB, &destination, None)
+        .backup(
+            rusqlite::MAIN_DB,
+            &destination,
+            None::<fn(rusqlite::backup::Progress)>,
+        )
         .map_err(backend)?;
     Ok(destination)
 }

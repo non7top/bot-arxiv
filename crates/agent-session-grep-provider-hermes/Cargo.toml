@@ -13,7 +13,7 @@ serde_json = { workspace = true }
 # Same pinned SQLite the other SQLite-reading providers use (already in the
 # workspace lockfile and vendored registry): the `state.db` variant opens its
 # private snapshot copy with `rusqlite`.
-rusqlite = { version = "0.40.2", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.41.0", default-features = false, features = ["bundled"] }
 
 [dev-dependencies]
 agent-session-grep-testkit = { path = "../agent-session-grep-testkit" }

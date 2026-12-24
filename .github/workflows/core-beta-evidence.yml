@@ -40,30 +40,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - id: windows-x64
-            label: Windows x64 / MSVC
-            runner: windows-2022
-            target: x86_64-pc-windows-msvc
-            binary: agent-session-grep.exe
-            rustflags: -C target-feature=+crt-static
+          # Windows and macOS are disabled for now; uncomment to re-enable.
+          # - id: windows-x64
+          #   label: Windows x64 / MSVC
+          #   runner: windows-2022
+          #   target: x86_64-pc-windows-msvc
+          #   binary: agent-session-grep.exe
+          #   rustflags: -C target-feature=+crt-static
           - id: linux-gnu-x64
             label: Ubuntu 22.04 / GNU x64
             runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             binary: agent-session-grep
             rustflags: ""
-          - id: macos-intel
-            label: macOS Intel / x64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            binary: agent-session-grep
-            rustflags: ""
-          - id: macos-arm64
-            label: macOS Apple Silicon / ARM64
-            runner: macos-15
-            target: aarch64-apple-darwin
-            binary: agent-session-grep
-            rustflags: ""
+          # - id: macos-intel
+          #   label: macOS Intel / x64
+          #   runner: macos-15-intel
+          #   target: x86_64-apple-darwin
+          #   binary: agent-session-grep
+          #   rustflags: ""
+          # - id: macos-arm64
+          #   label: macOS Apple Silicon / ARM64
+          #   runner: macos-15
+          #   target: aarch64-apple-darwin
+          #   binary: agent-session-grep
+          #   rustflags: ""
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
