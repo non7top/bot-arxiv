@@ -272,6 +272,7 @@ impl ProviderAdapter for AntigravityAdapter {
             .diagnostics
             .push("antigravity session identity lives in the brain/<uuid> directory name, not in the transcript file".into());
 
+        lines.report_oversized(&mut report);
         Ok(report)
     }
 }

@@ -1114,6 +1114,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             ));
         }
 
+        lines.report_oversized(&mut report);
         Ok(report)
     }
 }
@@ -2050,21 +2051,33 @@ mod tests {
     }
 
     #[test]
-    fn parse_source_rejects_oversized_record() {
-        // 大文件上限回归：单条记录超过 manifest max_record_size（8 MiB）时，
-        // 流式路径必须诚实拒绝（RecordTooLarge），而不是按文件大小分配内存。
-        let oversized = format!(
-            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{}\"}}}}\n",
-            "a".repeat((agent_session_grep_ports::STREAM_RECORD_MAX_BYTES as usize) + 1024)
+    fn parse_source_skips_oversized_record_and_indexes_the_rest() {
+        // One record over the 8 MiB limit must not refuse the file: the records around it
+        // are indexed and the skipped one is reported (issue 4).
+        let record = |text: &str| {
+            format!(
+                "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n"
+            )
+        };
+        let oversized = record(
+            &"a".repeat((agent_session_grep_ports::STREAM_RECORD_MAX_BYTES as usize) + 1024),
         );
-        let source = agent_session_grep_ports::SliceSource::new(oversized.as_bytes());
+        let input = format!("{}{}{}", record("before"), oversized, record("after"));
+        let source = agent_session_grep_ports::SliceSource::new(input.as_bytes());
         let mut sink = CollectingSink::default();
-        let err = ClaudeCodeAdapter::new()
+        let report = ClaudeCodeAdapter::new()
             .parse_source(&source, &mut sink)
-            .unwrap_err();
+            .unwrap();
+        let texts: Vec<&str> = sink.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["before", "after"]);
+        assert_eq!(report.skipped, 1);
         assert!(
-            matches!(err, ProviderError::RecordTooLarge { .. }),
-            "got {err:?}"
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.starts_with("line 2: record of ") && d.ends_with("byte limit, skipped")),
+            "{:?}",
+            report.diagnostics
         );
     }
 
