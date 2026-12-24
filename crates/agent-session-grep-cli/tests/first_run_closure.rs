@@ -336,3 +336,43 @@ fn human_search_projection_stays_readable() {
     assert!(text.contains("show msg_v1_"), "{text}");
     assert!(text.contains("context ses_v1_"), "{text}");
 }
+
+#[test]
+fn human_search_shows_antigravity_workspace_and_prompt_title() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("agy.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let id = "11111111-2222-4333-8444-555555555555";
+    let root = sb.home.join(".gemini").join("antigravity-cli");
+    let logs = root
+        .join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs).expect("create antigravity logs dir");
+    let transcript = logs.join("transcript.jsonl");
+    let step = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-08-14T01:00:00Z","content":"<USER_REQUEST>\nrefactor the widget parser\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>"}"#;
+    std::fs::write(&transcript, format!("{step}\n")).expect("write transcript");
+    let history = format!(
+        "{{\"display\":\"x\",\"timestamp\":1,\"workspace\":\"/w/demo\",\"conversationId\":\"{id}\"}}\n"
+    );
+    std::fs::write(root.join("history.jsonl"), history).expect("write history");
+    let transcript_s = transcript.to_string_lossy().into_owned();
+
+    let synced = sb.run(&["--db", &db_s, "--robot", "sync", &transcript_s]);
+    assert!(
+        synced.status.success(),
+        "stdout={} stderr={}",
+        stdout(&synced),
+        stderr(&synced)
+    );
+
+    let out = sb.run(&["--db", &db_s, "search", "widget"]);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("/w/demo"), "{text}");
+    assert!(text.contains(id), "{text}");
+    assert!(text.contains("refactor th"), "{text}");
+    assert!(!text.contains("USER_REQUEST"), "{text}");
+}

@@ -103,6 +103,19 @@ const SESSION_SEARCH_FIELD_CHARS: usize = 4096;
 /// 借鉴清单 #6：≤80 字符，char 边界截断）。
 const SESSION_TITLE_MAX_CHARS: usize = 80;
 
+/// How much of the first user message is read before wrapper markup is stripped and the title is cut.
+const SESSION_TITLE_SOURCE_CHARS: usize = 4096;
+
+/// Title text of a first user message. Antigravity stores the prompt as
+/// `<USER_REQUEST>..</USER_REQUEST>` followed by metadata blocks; only the prompt is the title.
+fn title_from_user_text(text: &str) -> String {
+    let prompt = match text.trim_start().strip_prefix("<USER_REQUEST>") {
+        Some(rest) => rest.split("</USER_REQUEST>").next().unwrap_or(rest).trim(),
+        None => text,
+    };
+    prompt.chars().take(SESSION_TITLE_MAX_CHARS).collect()
+}
+
 /// 批量 INSERT 每块行数。
 ///
 /// 借鉴 hstry `bulk_insert_messages_in_tx`（MIT，
@@ -6590,7 +6603,11 @@ impl SqliteStore {
                 }
             }
         }
-        Self::first_user_text_for_session(conn, session_wire, SESSION_TITLE_MAX_CHARS)
+        let first_user =
+            Self::first_user_text_for_session(conn, session_wire, SESSION_TITLE_SOURCE_CHARS)?;
+        Ok(first_user
+            .map(|text| title_from_user_text(&text))
+            .filter(|title| !title.is_empty()))
     }
 
     /// Conflict-free resolved resume claim for one canonical Session。
@@ -17713,6 +17730,22 @@ mod tests {
             .next()
             .flatten();
         assert_eq!(title.as_deref(), Some("real prompt"));
+    }
+
+    #[test]
+    fn title_from_user_text_unwraps_user_request_markup_only() {
+        let wrapped = "<USER_REQUEST>\nfix the parser\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x\n</ADDITIONAL_METADATA>";
+        assert_eq!(title_from_user_text(wrapped), "fix the parser");
+        assert_eq!(title_from_user_text("plain prompt"), "plain prompt");
+        assert_eq!(
+            title_from_user_text("<USER_REQUEST>\n \n</USER_REQUEST>"),
+            ""
+        );
+        let long = format!("<USER_REQUEST>{}</USER_REQUEST>", "a".repeat(200));
+        assert_eq!(
+            title_from_user_text(&long).chars().count(),
+            SESSION_TITLE_MAX_CHARS
+        );
     }
 
     #[test]
