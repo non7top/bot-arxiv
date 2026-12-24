@@ -1460,8 +1460,8 @@ fn stale_index_projection_is_reported_refused_then_healed_by_sync_and_rebuild() 
         "健康库中文必须可检索"
     );
     let frame = parse_first_line(&run(&db, &["doctor"]));
-    assert_eq!(frame["data"]["index_projection_version"], 1);
-    assert_eq!(frame["data"]["index_projection_expected"], 1);
+    assert_eq!(frame["data"]["index_projection_version"], 2);
+    assert_eq!(frame["data"]["index_projection_expected"], 2);
     assert_eq!(frame["data"]["index_projection_stale"], false);
 
     // 改写成旧二进制留下的状态：FTS 正文回落为**纯 bigram** 词元流（单字词元
@@ -1531,7 +1531,7 @@ fn stale_index_projection_is_reported_refused_then_healed_by_sync_and_rebuild() 
 fn doctor_without_db_reports_expected_projection_version_and_no_guess() {
     // 无 --db：期望版本是构建事实，可报告；库侧事实无从得知 → 显式 null，不猜。
     let frame = parse_first_line(&run_bare(&["--robot", "doctor"]));
-    assert_eq!(frame["data"]["index_projection_expected"], 1);
+    assert_eq!(frame["data"]["index_projection_expected"], 2);
     assert!(frame["data"]["index_projection_version"].is_null());
     assert!(frame["data"]["index_projection_stale"].is_null());
 }
