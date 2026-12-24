@@ -307,7 +307,7 @@ fn command_name(args: &[String]) -> String {
                 it.next(); // 消费其取值
             }
             "--robot" | "--no-color" | "--help" | "-h" | "--version" | "-V" | "--discover"
-            | "--offline" => {}
+            | "--prune" | "--offline" => {}
             s => return s.to_string(),
         }
     }
@@ -369,7 +369,7 @@ fn intercept_help_or_version(args: &[String]) -> Option<HelpRequest> {
             "--help" | "-h" => prefix_help = true,
             "--version" | "-V" => prefix_version = true,
             // 裸 flag（无取值）不改变拦截判定：--robot/--no-color/--offline 等同理。
-            "--robot" | "--no-color" | "--discover" | "--offline" => {}
+            "--robot" | "--no-color" | "--discover" | "--prune" | "--offline" => {}
             // 带值 flag 跳过其取值，避免把取值误当命令名。
             "--db" | "--output" | "--request-id" | "--cursor" | "--max-items" | "--max-bytes"
             | "--max-messages" | "--max-evidence" | "--max-tokens" | "--policy" | "--level"
@@ -1451,6 +1451,7 @@ fn subcommand_help_text(cmd: &str) -> &'static str {
         "sync" => {
             "sync <file>...：原子扫描一个或多个 transcript 文件入库；无变化不写库。\n\
                    sync --discover：扫描已登记活动位置及 12 个默认 provider 数据根（~/.claude/projects、~/.codex/sessions 等，逐根登记扩展名 jsonl/json/db）下的源并同步。\n\
+                   sync --discover --prune: as above, and also remove indexed sources that are no longer on disk. By default they are kept, because agents delete old transcripts on their own.\n\
                    示例：agent-session-grep --db <path> --robot sync 会话.jsonl\n\
                    示例：agent-session-grep --db <path> sync --discover\n\
                    约束：单个 transcript 文件应只包含一个会话；检测到多个 sessionId 时仍归属首个会话，并在 warnings 报告。\n\
@@ -1669,6 +1670,7 @@ fn is_known_flag_name(token: &str) -> bool {
             | "--around"
             | "--snapshot-json"
             | "--discover"
+            | "--prune"
             | "--offline"
             | "--main-only"
             | "--subagent-only"
@@ -1764,7 +1766,7 @@ fn parse_db_flag(args: &[String]) -> Result<(String, Vec<String>), CliError> {
                 it.next(); // 消费其取值（--db 取值已由 extract_db_flag 校验）
             }
             "--robot" | "--no-color" | "--help" | "-h" | "--version" | "-V" | "--discover"
-            | "--offline" => {}
+            | "--prune" | "--offline" => {}
             other => {
                 seen_command = true;
                 rest.push(other.to_string());
@@ -1826,7 +1828,7 @@ fn bare_positionals(args: &[String]) -> Vec<String> {
                 it.next(); // 消费其取值
             }
             "--robot" | "--no-color" | "--help" | "-h" | "--version" | "-V" | "--discover"
-            | "--offline" => {}
+            | "--prune" | "--offline" => {}
             s => out.push(s.to_string()),
         }
     }
@@ -2117,6 +2119,12 @@ fn dispatch(
         "sync" => {
             let mut args = rest.to_vec();
             let discover = take_bool_flag(&mut args, "--discover");
+            let prune = take_bool_flag(&mut args, "--prune");
+            if prune && !discover {
+                return Err(CliError::usage(
+                    "sync --prune applies to --discover only; it removes indexed sources that are no longer on disk",
+                ));
+            }
             let (data, warnings) = if discover {
                 // --discover 不接受额外参数（路径由发现填充）。未知 flag 也不能
                 // 静默忽略，否则拼写错误会伪装成成功的空发现。
@@ -2125,7 +2133,13 @@ fn dispatch(
                         "sync --discover 不接受路径或额外 flag；路径由 provider 数据根自动发现",
                     ));
                 }
-                sync_discover(store, db, mode == protocol::OutputMode::Jsonl, request_id)?
+                sync_discover(
+                    store,
+                    db,
+                    mode == protocol::OutputMode::Jsonl,
+                    request_id,
+                    prune,
+                )?
             } else {
                 sync_files(
                     store,
@@ -3844,24 +3858,33 @@ fn discover_provider_sources(
     (paths, complete)
 }
 
-/// `sync --discover` 的 per-provider 发现结果。
+/// Per-provider result of `sync --discover`.
 struct ProviderDiscovery {
     id: String,
     found: usize,
+    /// Indexed sources no longer on disk that this run tombstoned (`--prune` only).
     removed: usize,
+    /// Indexed sources no longer on disk that this run kept (the default).
+    missing: usize,
     complete: bool,
 }
 
-/// 执行 `sync --discover`：遍历所有已知 provider 的数据根，按各自登记的扩展名收集
-/// 源文件，diff 已存路径合成空批 tombstone（仅完整扫描时），并把发现的路径与合成批
-/// 一起交给 [`sync_files`] 的核心流程。
+/// Run `sync --discover`: walk every known provider's data root, collect sources by
+/// each root's registered extension and hand them to the [`sync_files`] core.
 ///
-/// 隐私：结果只报计数与 provider id，绝不包含绝对 transcript 路径。
+/// Indexed sources that a complete scan no longer finds are kept by default: agents
+/// delete old transcripts (Claude Code after 30 days), and the index must outlive
+/// them. With `prune`, a complete scan instead synthesizes empty tombstone batches
+/// for them.
+///
+/// Privacy: the result reports counts and provider ids only, never an absolute
+/// transcript path.
 fn sync_discover(
     store: &SqliteStore,
     db: &str,
     progress: bool,
     request_id: Option<&str>,
+    prune: bool,
 ) -> Result<(serde_json::Value, Vec<String>), CliError> {
     let mut all_paths: Vec<String> = Vec::new();
     let mut providers_out: Vec<ProviderDiscovery> = Vec::new();
@@ -3926,6 +3949,7 @@ fn sync_discover(
             id: pid,
             found,
             removed: 0,
+            missing: 0,
             complete,
         });
     }
@@ -3964,12 +3988,18 @@ fn sync_discover(
             .collect::<Result<_, _>>()
             .map_err(ProtocolError::from_private_port_error)?;
         let mut removed = 0usize;
+        let mut missing = 0usize;
         for prior_path in &prior {
             let key =
                 agent_session_grep_application::relocation::normalize_absolute_path(prior_path)
                     .map_err(ProtocolError::from_private_port_error)?;
             if !discovered_for_provider.contains(&key) {
-                // 源曾在该 provider 下被 sync，本次完整扫描未出现在磁盘上 → 合成空批。
+                if !prune {
+                    missing += 1;
+                    continue;
+                }
+                // The source was synced under this provider and a complete scan did
+                // not find it on disk: synthesize an empty batch.
                 synthetic_batches.push(SourceBatch {
                     source_path: prior_path.clone(),
                     entries: Vec::new(),
@@ -3987,13 +4017,14 @@ fn sync_discover(
             }
         }
         providers_out[i].removed = removed;
+        providers_out[i].missing = missing;
     }
     // 把发现的路径交给 sync_files 核心（绕过目录拒绝 guard）。
     // 若既无发现的源也无被删除的源（例如本机未安装任何 provider），返回一个
     // 不推进 generation 的空成功，而非 usage error——discover 空跑是合法状态。
     // 但"零发现"不能留给用户猜（B3）：明确说明需要显式指定源，并给出可直接
     // 复制执行的命令。
-    let (sync_data, warnings) = if unique.is_empty() && synthetic_batches.is_empty() {
+    let (sync_data, mut warnings) = if unique.is_empty() && synthetic_batches.is_empty() {
         let generation = store.active_generation().map_err(ProtocolError::from)?;
         (
             serde_json::json!({
@@ -4028,7 +4059,14 @@ fn sync_discover(
             request_id,
         )?
     };
-    // 组装 discovery 结果对象（绝不含绝对路径）。
+    let missing_total: usize = providers_out.iter().map(|p| p.missing).sum();
+    if missing_total > 0 {
+        warnings.push(format!(
+            "{missing_total} indexed source(s) are no longer on disk; their messages stay \
+             searchable. Use `sync --discover --prune` to remove them from the index."
+        ));
+    }
+    // Assemble the discovery result (never an absolute path).
     let providers_json: Vec<serde_json::Value> = providers_out
         .iter()
         .map(|p| {
@@ -4036,6 +4074,7 @@ fn sync_discover(
                 "id": p.id,
                 "found": p.found,
                 "removed": p.removed,
+                "missing": p.missing,
                 "complete": p.complete,
             })
         })

@@ -6666,7 +6666,7 @@ fn sync_discover_backfills_explicit_source_before_tombstone_diff() {
     assert!(out.status.success(), "discover backfill: {}", stdout(&out));
 
     std::fs::remove_file(&claude_file).expect("remove fixture");
-    let out = run_with_home(&db, &home, &["sync", "--discover"]);
+    let out = run_with_home(&db, &home, &["sync", "--discover", "--prune"]);
     assert!(out.status.success(), "discover removal: {}", stdout(&out));
     let frame = parse_first_line(&out);
     let claude = frame["data"]["discovery"]["providers"]
@@ -6712,9 +6712,10 @@ fn sync_discover_tombstones_removed_source_on_complete_scan() {
         stdout(&out)
     );
 
-    // 删除源文件后再次 discover：完整扫描 → 合成空批 tombstone。
+    // After the source file is deleted, `--discover --prune` on a complete scan
+    // synthesizes an empty tombstone batch.
     std::fs::remove_file(&claude_file).expect("remove fixture");
-    let out = run_with_home(&db, &home, &["sync", "--discover"]);
+    let out = run_with_home(&db, &home, &["sync", "--discover", "--prune"]);
     assert!(out.status.success(), "second discover: {}", stdout(&out));
     let frame = parse_first_line(&out);
     let discovery = &frame["data"]["discovery"];
@@ -6737,6 +6738,70 @@ fn sync_discover_tombstones_removed_source_on_complete_scan() {
         "removed source's messages must be tombstoned: {}",
         stdout(&out)
     );
+}
+
+#[test]
+fn sync_discover_keeps_messages_of_a_source_removed_from_disk() {
+    let (home_dir, home) = discover_env();
+    let (_db_dir, db) = temp_db("discover-keep");
+    let claude_proj = home_dir
+        .path()
+        .join(".claude")
+        .join("projects")
+        .join("keep");
+    std::fs::create_dir_all(&claude_proj).expect("create claude proj dir");
+    let claude_file = claude_proj.join("keep.jsonl");
+    std::fs::write(
+        &claude_file,
+        format!("{}\n", claude_fixture("\"retained keeper\"")),
+    )
+    .expect("write claude fixture");
+
+    let out = run_with_home(&db, &home, &["sync", "--discover"]);
+    assert!(out.status.success(), "first discover: {}", stdout(&out));
+
+    // The agent deletes its transcript (Claude Code does so after 30 days).
+    std::fs::remove_file(&claude_file).expect("remove fixture");
+    let out = run_with_home(&db, &home, &["sync", "--discover"]);
+    assert!(out.status.success(), "second discover: {}", stdout(&out));
+    let frame = parse_first_line(&out);
+    let claude = frame["data"]["discovery"]["providers"]
+        .as_array()
+        .expect("providers")
+        .iter()
+        .find(|p| p["id"] == "claude-code")
+        .expect("claude-code");
+    assert_eq!(claude["complete"], true, "{frame}");
+    assert_eq!(
+        claude["removed"], 0,
+        "default sync must not remove: {frame}"
+    );
+    assert_eq!(claude["missing"], 1, "missing source is reported: {frame}");
+    assert!(
+        frame["warnings"].to_string().contains("--prune"),
+        "warning names the opt-in: {frame}"
+    );
+
+    let out = run_with_home(&db, &home, &["search", "retained"]);
+    assert!(
+        stdout(&out).contains("msg_v1_"),
+        "message of a deleted transcript must stay searchable: {}",
+        stdout(&out)
+    );
+
+    // A second default run changes nothing either.
+    let out = run_with_home(&db, &home, &["sync", "--discover"]);
+    assert!(out.status.success(), "third discover: {}", stdout(&out));
+    let out = run_with_home(&db, &home, &["search", "retained"]);
+    assert!(stdout(&out).contains("msg_v1_"), "{}", stdout(&out));
+}
+
+#[test]
+fn sync_prune_without_discover_is_a_usage_error() {
+    let (_db_dir, db) = temp_db("prune-usage");
+    let out = run(&db, &["sync", "--prune", "x.jsonl"]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
 }
 
 #[test]

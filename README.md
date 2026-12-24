@@ -70,6 +70,11 @@ asg sync --discover
 # If discovery finds nothing, name the transcripts yourself:
 # asg sync <file.jsonl>...
 
+# When an agent deletes an old transcript (Claude Code does after 30 days by
+# default), `sync --discover` keeps its messages in the index. To remove indexed
+# sources that are no longer on disk, ask for it explicitly:
+# asg sync --discover --prune
+
 # 4. search across all providers
 asg search "authentication refactor"
 
