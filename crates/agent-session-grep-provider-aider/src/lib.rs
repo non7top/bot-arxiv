@@ -55,8 +55,8 @@ impl ProviderAdapter for AiderAdapter {
     }
 
     fn probe(&self, bytes: &[u8]) -> Result<ProbeResult, ProviderError> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|e| ProviderError::StructuralFatal(format!("not valid UTF-8: {e}")))?;
+        let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
+        let text: &str = &decoded;
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
         let mut matched = Vec::new();
@@ -126,9 +126,6 @@ impl ProviderAdapter for AiderAdapter {
         bytes: &[u8],
         sink: &mut dyn CanonicalEventSink,
     ) -> Result<ParseReport, ProviderError> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|e| ProviderError::StructuralFatal(format!("not valid UTF-8: {e}")))?;
-
         let mut report = ParseReport::default();
         let mut seq: u32 = 0;
         let mut offset: u64 = 0;
@@ -149,7 +146,8 @@ impl ProviderAdapter for AiderAdapter {
                 text.clear();
                 return Ok(());
             }
-            let end = *start + text.len() as u64;
+            // Lossy decoding can make the text longer than its source bytes.
+            let end = (*start + text.len() as u64).min(bytes.len() as u64);
             sink.emit_message(MessageEvent {
                 session: None,
                 seq: *seq,
@@ -168,9 +166,18 @@ impl ProviderAdapter for AiderAdapter {
             Ok(())
         };
 
-        for (line_no, raw_line) in text.split_inclusive('\n').enumerate() {
+        // Decode per line so `offset` stays in source bytes when a line is lossy.
+        for (line_no, raw_bytes) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+            let (decoded, lossy) = agent_session_grep_ports::decode_lossy(raw_bytes);
+            let raw_line: &str = &decoded;
+            if lossy {
+                report.diagnostics.push(format!(
+                    "line {}: invalid UTF-8 replaced with U+FFFD",
+                    line_no + 1
+                ));
+            }
             let start = offset;
-            offset += raw_line.len() as u64;
+            offset += raw_bytes.len() as u64;
             let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
             let line = line.strip_suffix('\r').unwrap_or(line);
             let parse_line = if line_no == 0 {

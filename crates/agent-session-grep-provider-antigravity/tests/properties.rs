@@ -843,7 +843,9 @@ fn prop_golden_mutations_never_panic_and_output_stays_legal() {
                     "seed={seed} op={op}: span ({start},{end}) 越界（len={}）",
                     mutated.len()
                 );
-                // span 回切：必须指向一条完整源行（去行尾），且是完整 JSON 记录。
+                // Span read-back: must point at one complete source line (without the
+                // line ending) that is a complete JSON record once decoded the way the
+                // adapter decodes it (invalid UTF-8 replaced by U+FFFD).
                 let rest = &mutated[start as usize..];
                 let line_len = rest.iter().position(|b| *b == b'\n').unwrap_or(rest.len());
                 let line = &rest[..line_len];
@@ -860,12 +862,13 @@ fn prop_golden_mutations_never_panic_and_output_stays_legal() {
                     "seed={seed} op={op}: seq={} span 切片必须与源行逐字节一致",
                     m.seq
                 );
-                let rec: Value = serde_json::from_slice(line).unwrap_or_else(|e| {
-                    panic!(
-                        "seed={seed} op={op}: seq={} span 指向的行必须是完整 JSON 记录: {e}",
-                        m.seq
-                    )
-                });
+                let rec: Value = serde_json::from_str(&String::from_utf8_lossy(line))
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "seed={seed} op={op}: seq={} span 指向的行必须是完整 JSON 记录: {e}",
+                            m.seq
+                        )
+                    });
                 // span 指向的行必须与消息自洽：消息正是从该行发出的，因此
                 // source 决定角色、CONVERSATION_HISTORY 绝不产出、正文必须等于
                 // 该行的 content（空则 thinking）。变异可以删掉 step_index——

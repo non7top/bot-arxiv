@@ -81,8 +81,8 @@ impl ProviderAdapter for AntigravityAdapter {
     }
 
     fn probe(&self, bytes: &[u8]) -> Result<ProbeResult, ProviderError> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|e| ProviderError::StructuralFatal(format!("not valid UTF-8: {e}")))?;
+        let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
+        let text: &str = &decoded;
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
         let mut matched = Vec::new();
@@ -188,15 +188,21 @@ impl ProviderAdapter for AntigravityAdapter {
         let mut seq: u32 = 0;
 
         while let Some(line) = lines.next_record()? {
-            // 行负载已由 BoundedLineReader 剥离 \n/\r 与首行 BOM，span 仍以
-            // 快照字节为坐标系（start/end 与整段 parse 逐字节一致）。
-            let parse_line = std::str::from_utf8(line.bytes)
-                .map_err(|e| ProviderError::StructuralFatal(format!("not valid UTF-8: {e}")))?;
+            // BoundedLineReader already stripped \n/\r and the first-line BOM; spans
+            // keep snapshot byte coordinates (start/end match a whole-slice parse).
+            let (decoded, lossy) = agent_session_grep_ports::decode_lossy(line.bytes);
+            let parse_line: &str = &decoded;
             let line_no = line.number - 1;
             let start = line.start;
             let end = line.end;
             if parse_line.trim().is_empty() {
                 continue;
+            }
+            if lossy {
+                report.diagnostics.push(format!(
+                    "line {}: invalid UTF-8 replaced with U+FFFD",
+                    line_no + 1
+                ));
             }
 
             let rec: StepRecord = match serde_json::from_str(parse_line) {
@@ -405,6 +411,36 @@ mod tests {
         let result = adapter.probe(fixture.as_bytes()).unwrap();
         assert_eq!(result.confidence, Confidence::Confirmed);
         assert!(!result.unmatched_evidence.is_empty());
+    }
+
+    #[test]
+    fn probe_accepts_a_slice_cut_through_a_multibyte_character() {
+        let adapter = AntigravityAdapter::new();
+        let mut bytes = transcript_fixture().into_bytes();
+        // First byte of a three-byte character, cut off at the end of the slice.
+        bytes.extend_from_slice(b"{\"step_index\":3,\"content\":\"cut \xe2");
+        let result = adapter.probe(&bytes).unwrap();
+        assert_eq!(result.variant_id, VARIANT_ID);
+    }
+
+    #[test]
+    fn parse_keeps_text_around_invalid_utf8() {
+        let adapter = AntigravityAdapter::new();
+        let mut fixture = Vec::new();
+        fixture.extend_from_slice(
+            br#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"before "#,
+        );
+        fixture.push(0xFF);
+        fixture.extend_from_slice(b" after\"}\n");
+        fixture.extend_from_slice(
+            br#"{"step_index":1,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"next"}"#,
+        );
+        let mut sink = RecordingSink { events: Vec::new() };
+        let report = adapter.parse(&fixture, &mut sink).unwrap();
+        assert_eq!(report.committed, 2);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(sink.events[0].3, "before \u{fffd} after");
+        assert_eq!(sink.events[1].3, "next");
     }
 
     #[test]

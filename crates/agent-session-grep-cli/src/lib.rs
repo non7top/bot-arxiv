@@ -5786,6 +5786,53 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_in_one_record_does_not_refuse_the_source() {
+        let jsonl_providers = [
+            "antigravity",
+            "claude-code",
+            "codex",
+            "grok-build",
+            "kimi-code",
+            "openclaw",
+            "pi",
+            "qoder",
+            "tencent-codebuddy",
+        ];
+        for (provider, golden) in TWIN_FIXTURES
+            .iter()
+            .filter(|(id, _)| jsonl_providers.contains(id))
+        {
+            let clean = stage_with_source(
+                &agent_session_grep_ports::SliceSource::new(golden),
+                Some(provider),
+            )
+            .unwrap_or_else(|e| panic!("{provider}: clean fixture refused: {}", e.0.message))
+            .0
+            .messages
+            .len();
+
+            let mut damaged = golden.to_vec();
+            let at = damaged
+                .windows(3)
+                .rposition(|w| w == b"\":\"")
+                .map(|i| i + 3)
+                .unwrap_or_else(|| panic!("{provider}: fixture has no string value"));
+            damaged.insert(at, 0xFF);
+
+            let staged = stage_with_source(
+                &agent_session_grep_ports::SliceSource::new(&damaged),
+                Some(provider),
+            )
+            .unwrap_or_else(|e| panic!("{provider}: damaged source refused: {}", e.0.message));
+            assert!(
+                staged.0.messages.len() + 1 >= clean,
+                "{provider}: only the damaged record may be affected ({} of {clean} kept)",
+                staged.0.messages.len()
+            );
+        }
+    }
+
+    #[test]
     fn twin_fixture_table_covers_every_record_stream_provider() {
         // 新增 provider 而未登记 fixture 时立即失败，否则下面的 twin 守卫会静默
         // 漏检新来者——pi/openclaw 的碰撞正是"没人对照过"才活到运行期的。

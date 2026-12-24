@@ -945,12 +945,13 @@ fn prop_golden_mutations_never_panic_and_output_stays_legal() {
                     "seed={seed} op={op}: seq={} span 切片必须与源行逐字节一致",
                     m.seq
                 );
-                let rec: Value = serde_json::from_slice(line).unwrap_or_else(|e| {
-                    panic!(
-                        "seed={seed} op={op}: seq={} span 指向的行必须是完整 JSON 记录: {e}",
-                        m.seq
-                    )
-                });
+                let rec: Value = serde_json::from_str(&String::from_utf8_lossy(line))
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "seed={seed} op={op}: seq={} span 指向的行必须是完整 JSON 记录: {e}",
+                            m.seq
+                        )
+                    });
                 let kind = rec["params"]["update"]["sessionUpdate"]
                     .as_str()
                     .unwrap_or("");

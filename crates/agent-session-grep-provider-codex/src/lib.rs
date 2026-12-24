@@ -696,8 +696,8 @@ impl ProviderAdapter for CodexAdapter {
     }
 
     fn probe(&self, bytes: &[u8]) -> Result<ProbeResult, ProviderError> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|e| ProviderError::StructuralFatal(format!("not valid UTF-8: {e}")))?;
+        let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
+        let text: &str = &decoded;
         // UTF-8 BOM（Windows 编辑器常见）不属于 JSON 语法：先剥离再逐行判定。
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
@@ -872,11 +872,17 @@ impl ProviderAdapter for CodexAdapter {
         let mut usage_state = CodexUsageState::default();
 
         while let Some(line) = lines.next_record()? {
-            // 行负载已由 BoundedLineReader 剥离 \n/\r 与首行 BOM，span 仍以
-            // 快照字节为坐标系（start/end 与整段 parse 逐字节一致）。
-            let parse_line = std::str::from_utf8(line.bytes)
-                .map_err(|e| ProviderError::StructuralFatal(format!("not valid UTF-8: {e}")))?;
+            // BoundedLineReader already stripped \n/\r and the first-line BOM; spans
+            // keep snapshot byte coordinates (start/end match a whole-slice parse).
+            let (decoded, lossy) = agent_session_grep_ports::decode_lossy(line.bytes);
+            let parse_line: &str = &decoded;
             let line_no = line.number - 1;
+            if lossy {
+                report.diagnostics.push(format!(
+                    "line {}: invalid UTF-8 replaced with U+FFFD",
+                    line_no + 1
+                ));
+            }
             let start = line.start;
             let end = line.end;
             if parse_line.trim().is_empty() {

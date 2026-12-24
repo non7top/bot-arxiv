@@ -24,8 +24,8 @@ test that fails before the change and passes after it.
 
 | ID | Case | Where | Today | Target | Status |
 |----|------|-------|-------|--------|--------|
-| R1 | Invalid UTF-8 anywhere in the probe sample (first 64 non-blank lines) of a line-oriented provider | `probe` in claude, codex, antigravity, codebuddy, grok, kimi, openclaw, pi, qoder, aider | probe fails, source reported as "no provider recognized" | decode lossily (U+FFFD) per line for probing | open (code, repro on antigravity chunk files) |
-| R2 | Invalid UTF-8 inside one record while parsing | `parse_source` of the same providers (claude `lib.rs` line ~914) | `StructuralFatal`, whole file rolled back | decode that record lossily, keep the text around the bad bytes, add a diagnostic | open (code) |
+| R1 | Invalid UTF-8 anywhere in the probe sample (first 64 non-blank lines) of a line-oriented provider | `probe` in claude, codex, antigravity, codebuddy, grok, kimi, openclaw, pi, qoder, aider | probe fails, source reported as "no provider recognized" | decode lossily (U+FFFD) per line for probing | fixed (issue 3; also cline and hermes) |
+| R2 | Invalid UTF-8 inside one record while parsing | `parse_source` of the same providers (claude `lib.rs` line ~914) | `StructuralFatal`, whole file rolled back | decode that record lossily, keep the text around the bad bytes, add a diagnostic | fixed (issue 3) |
 | R3 | One record larger than the record cap (8 MiB) | `read_one_bounded_line` in `crates/agent-session-grep-ports/src/lib.rs`, used by the probe sample and by parse | `RecordTooLarge` aborts the whole file | skip that record up to the next newline, add a diagnostic, continue | open (code) |
 | R4 | Too many broken lines in the probe sample (more than the tolerance) | claude `probe` (`SAMPLE_BROKEN_TOLERANCE`); codex has a similar "sampled lines parsed" refusal, other providers to confirm | whole source refused although other lines parse | refuse only when no sampled line parses as a provider record | open (code, claude only) |
 | R5 | Whitespace-only file | `probe` ("empty input: no non-blank lines") | refused | treat as an empty source, no error | open (code) |

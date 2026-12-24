@@ -1549,6 +1549,16 @@ impl<'a> BoundedLineReader<'a> {
     }
 }
 
+/// Decode record bytes as UTF-8, replacing invalid sequences with U+FFFD.
+///
+/// The flag is true when a replacement happened, so the caller can report a
+/// diagnostic instead of refusing the record or the whole source.
+pub fn decode_lossy(bytes: &[u8]) -> (std::borrow::Cow<'_, str>, bool) {
+    let text = String::from_utf8_lossy(bytes);
+    let replaced = matches!(text, std::borrow::Cow::Owned(_));
+    (text, replaced)
+}
+
 /// Visit a line-delimited source without retaining more than one bounded
 /// record. `visit` is called synchronously per record; the borrowed `bytes`
 /// slice is only valid for the duration of the call.

@@ -732,8 +732,9 @@ fn prop_golden_mutations_never_panic_nor_partial_commit() {
                         s <= e && e <= bytes.len() as u64,
                         "seed={seed} msg[{i}]: span ({s},{e}) 必须在源字节界内"
                     );
+                    // Lossy decoding can make the text longer than its source bytes.
                     assert!(
-                        (e - s) as usize >= m.text.len(),
+                        std::str::from_utf8(&bytes).is_err() || (e - s) as usize >= m.text.len(),
                         "seed={seed} msg[{i}]: span 长度（未修剪）不得短于 emit 文本（已修剪）"
                     );
                 }
