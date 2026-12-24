@@ -125,8 +125,8 @@ Operational facts:
 from the same source bytes. A second, orthogonal axis is what the store
 *projects* out of the authoritative catalog into the search index —
 the FTS token stream and the derived per-session projections. Changing that
-projection (the CJK tokenizer, the `MESSAGE_FTS_MAX_CHARS` retention cap, the
-`searchable_text` rule, which fields `session_fts` carries, the
+projection (the CJK tokenizer, any bound on how much of a message is indexed,
+the `searchable_text` rule, which fields `session_fts` carries, the
 `session_titles` derivation chain, or the `session_repo_slugs` slug rule)
 makes every row already on disk incomparable with what the query side now
 produces. Indexing and querying must apply the *same* transform.
