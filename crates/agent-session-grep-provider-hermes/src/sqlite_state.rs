@@ -609,6 +609,7 @@ fn parse_with_limits(
     }
 
     let mut sessions: Vec<SessionRow> = Vec::new();
+    let mut duplicate_session_rows = 0_u64;
     {
         let mut session_rows = 0_u64;
         let mut session_ids = std::collections::BTreeSet::new();
@@ -642,13 +643,12 @@ fn parse_with_limits(
                     continue;
                 }
             };
-            // Column presence does not guarantee a UNIQUE constraint. Repeated
-            // accepted ids would read the same messages twice; unread orphans
-            // could then conceal that overcount in the final reconciliation.
+            // Column presence does not guarantee a UNIQUE constraint. Walking a
+            // repeated id would read the same messages twice, so only the first
+            // row of an id is kept.
             if !session_ids.insert(id.clone()) {
-                return Err(ProviderError::StructuralFatal(
-                    "hermes state.db has duplicate session ids".into(),
-                ));
+                duplicate_session_rows += 1;
+                continue;
             }
             // `started_at` is validated and normalized to milliseconds, but is
             // never used as a message-timestamp fallback: a NULL message
@@ -682,6 +682,12 @@ fn parse_with_limits(
         }
     }
 
+    if duplicate_session_rows > 0 {
+        report.diagnostics.push(format!(
+            "state.db: {duplicate_session_rows} session row(s) repeat an earlier session id and \
+             are skipped; each id is read once"
+        ));
+    }
     let orphan_count = orphan_messages(conn, MAX_ORPHAN_CENSUS)?;
     if orphan_count > 0 {
         report.diagnostics.push(format!(
@@ -729,6 +735,7 @@ fn parse_with_limits(
             skipped: 0,
         };
         let mut defect_note = Vec::<String>::new();
+        let mut coerced_rows = 0_u64;
         let mut statement = conn.prepare(&select_messages).map_err(sql_error)?;
         let session_key = if session.is_blob {
             ValueRef::Blob(session.id.as_bytes())
@@ -743,12 +750,12 @@ fn parse_with_limits(
         .map_err(sql_error)?;
         while let Some(row) = rows.next().map_err(sql_error)? {
             // Numeric affinity can make distinct ids such as "01" and "1"
-            // match one row even under COLLATE BINARY. Successful walks must
-            // partition rows by the exact observed key, without coercion.
+            // match one row even under COLLATE BINARY. Walks must partition
+            // rows by the exact observed key, so a coerced match is left
+            // unread (it is counted with the unread rows below).
             if row.get_ref(8).map_err(sql_error)? != session_key {
-                return Err(ProviderError::StructuralFatal(
-                    "hermes state.db has inconsistent session/message ownership".into(),
-                ));
+                coerced_rows += 1;
+                continue;
             }
             message_rows += 1;
             if message_rows > limits.max_messages {
@@ -914,6 +921,13 @@ fn parse_with_limits(
         drop(rows);
         drop(statement);
 
+        if coerced_rows > 0 {
+            defect_note.push(format!(
+                "state.db session {}: {coerced_rows} message row(s) match this id only through \
+                 SQLite type coercion; not read",
+                session.id
+            ));
+        }
         report.skipped += walk.skipped as usize;
         report.diagnostics.extend(defect_note);
         let has_tool_observations = walk.tool.compact_calls > 0
@@ -941,13 +955,13 @@ fn parse_with_limits(
         }
     }
 
-    let unread_message_rows = source_message_rows
-        .checked_sub(message_rows)
-        .ok_or_else(|| {
-            ProviderError::StructuralFatal(
-                "hermes state.db message accounting is inconsistent".into(),
-            )
-        })?;
+    if message_rows > source_message_rows {
+        report.diagnostics.push(format!(
+            "state.db: {message_rows} message row(s) were read but only {source_message_rows} \
+             were counted; the unread count is taken as 0"
+        ));
+    }
+    let unread_message_rows = source_message_rows.saturating_sub(message_rows);
     // Per-session skips already count visited bad rows. Only the remaining
     // rows (orphans or messages excluded by invalid session ids) are added.
     report.skipped += unread_message_rows as usize;
@@ -1633,48 +1647,58 @@ INSERT INTO messages (id, session_id, role, content) VALUES (5, 's1', NULL, 'nul
     }
 
     #[test]
-    fn parse_rejects_duplicate_sessions_even_when_orphans_hide_overcounting() {
+    fn parse_reads_a_repeated_session_id_once_even_when_orphans_hide_overcounting() {
         let schema = SCHEMA.replace("id TEXT PRIMARY KEY", "id TEXT");
         for duplicate in ["'s1'", "CAST('s1' AS BLOB)"] {
             let scratch = scratch("duplicate-session-accounting");
             let bytes = state_db(
                 &scratch,
                 &format!(
-                    "{schema}INSERT INTO sessions VALUES ('s1', NULL), ({duplicate}, 1.0); \
+                    "{schema}INSERT INTO sessions VALUES ('s1', NULL), ({duplicate}, 1.0), ('s2', NULL); \
                      INSERT INTO messages (id, session_id, role, content) VALUES \
-                     (1, 's1', 'user', 'kept once'), (2, 'missing', 'user', 'orphan body');"
+                     (1, 's1', 'user', 'kept once'), (2, 'missing', 'user', 'orphan body'), \
+                     (3, 's2', 'user', 'other session');"
                 ),
             );
-            let mut sink = RecordingSink::default();
-            let error = parse(&bytes, &mut sink)
-                .expect_err("duplicate accepted session ids make the walk ambiguous");
-            assert!(matches!(error, ProviderError::StructuralFatal(ref reason)
-                if reason.contains("duplicate session id")));
+            let (report, sink) = parse_ok(&bytes);
+            assert_eq!((report.committed, report.skipped), (2, 1));
+            assert_eq!(sink.messages.len(), 2);
             assert!(
-                sink.messages.is_empty(),
-                "duplicates must fail before emission"
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|line| line.contains("repeat an earlier session id")),
+                "{:?}",
+                report.diagnostics
             );
         }
     }
 
     #[test]
-    fn parse_rejects_coercing_session_matches_even_when_orphans_hide_overcounting() {
+    fn parse_leaves_coercing_session_matches_unread_without_refusing_the_database() {
         let scratch = scratch("coercing-session-accounting");
         let schema = SCHEMA.replace("session_id TEXT", "session_id NUMERIC");
         let bytes = state_db(
             &scratch,
             &format!(
-                "{schema}INSERT INTO sessions VALUES ('01', NULL), ('1', NULL); \
+                "{schema}INSERT INTO sessions VALUES ('01', NULL), ('1', NULL), ('ok', NULL); \
                  INSERT INTO messages (id, session_id, role, content) VALUES \
-                 (1, 1, 'user', 'kept once'), (2, 99, 'user', 'orphan body');"
+                 (1, 1, 'user', 'coerced once'), (2, 99, 'user', 'orphan body'), \
+                 (3, 'ok', 'user', 'good body');"
             ),
         );
-        let mut sink = RecordingSink::default();
-        let error = parse(&bytes, &mut sink)
-            .expect_err("numeric affinity must not make two session walks emit the same row");
-        assert!(matches!(error, ProviderError::StructuralFatal(ref reason)
-            if reason.contains("inconsistent session/message ownership")));
-        assert!(sink.messages.is_empty());
+        let (report, sink) = parse_ok(&bytes);
+        assert_eq!((report.committed, report.skipped), (1, 2));
+        assert_eq!(sink.messages.len(), 1);
+        assert_eq!(sink.messages[0].text, "good body");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("SQLite type coercion")),
+            "{:?}",
+            report.diagnostics
+        );
     }
 
     #[test]
