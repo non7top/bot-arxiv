@@ -4,6 +4,30 @@ All notable changes to agent-session-grep are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0](https://github.com/non7top/bot-arxiv/compare/v0.1.0...v0.2.0) (2026-12-25)
+
+
+### Features
+
+* **antigravity:** use the summaries database title as the session title ([982618e](https://github.com/non7top/bot-arxiv/commit/982618e94a55fe3e1a0c5fabafd0fa87e48348a7))
+* **sessions:** list sessions by last activity with provider, title, repo, working directory and timestamps ([23c51ef](https://github.com/non7top/bot-arxiv/commit/23c51efc045f44768b394ad2e400490ac04a7f57))
+* **sessions:** list sessions by last activity with provider, title, repo, working directory and timestamps ([53b58e6](https://github.com/non7top/bot-arxiv/commit/53b58e643a15d101d4ac9036d229473607accc0a))
+* **web:** browse sessions by last activity and jump from a search hit to its message ([90ce291](https://github.com/non7top/bot-arxiv/commit/90ce291665f1bec5c1de30e08bc80f3095518fcd))
+* **web:** browse sessions by last activity and jump from a search hit to its message ([8912084](https://github.com/non7top/bot-arxiv/commit/891208448612c60b775dc87577603f855422c5f2))
+
+
+### Bug Fixes
+
+* **docs:** add the governance record to the session browser ADR ([247f5f0](https://github.com/non7top/bot-arxiv/commit/247f5f0616321ffc716c4111d8e655b9c7fa0a1f))
+* **probe:** refuse a source only when no sampled line parses and treat whitespace-only files as empty ([a8d6a40](https://github.com/non7top/bot-arxiv/commit/a8d6a406843f2e32091c7aeba88bb0c1bf8b2761))
+* **probe:** refuse a source only when no sampled line parses and treat whitespace-only files as empty ([7f2e67c](https://github.com/non7top/bot-arxiv/commit/7f2e67c7bd0cc3a63abccbbbbcc2bee594366ba0))
+* **release:** find the release tag from the release assets instead of the workflow run commit ([73dc5c2](https://github.com/non7top/bot-arxiv/commit/73dc5c2000a0e07b49f511b644a63fb288c570e5))
+* **release:** find the release tag from the release assets instead of the workflow run commit ([c2d4b88](https://github.com/non7top/bot-arxiv/commit/c2d4b88ea831ac827c0e83f2cb93d0c2062c8422))
+* **release:** match Cargo.lock packages by the parsed name value so release PRs bump the lock file ([9fe4236](https://github.com/non7top/bot-arxiv/commit/9fe423669c2bb327b5d9ccf027dfef36fca37f88))
+* **release:** match Cargo.lock packages by the parsed name value so release PRs bump the lock file ([5df3b59](https://github.com/non7top/bot-arxiv/commit/5df3b5974cf70924a8d9d5fda8b807b535e89452))
+* **release:** stop tests and README from pinning the released version number ([2bfad80](https://github.com/non7top/bot-arxiv/commit/2bfad80b0d473764fe29db5fa17b8cefa0a426fd))
+* **release:** stop tests and README from pinning the released version number ([28f7eb8](https://github.com/non7top/bot-arxiv/commit/28f7eb84730f2d2dfe1a2054cbd5747251513331))
+
 ## 0.1.0 (2026-12-25)
 
 
