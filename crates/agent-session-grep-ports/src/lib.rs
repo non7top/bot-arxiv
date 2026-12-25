@@ -1826,6 +1826,11 @@ pub trait ProviderAdapter: Send + Sync {
                 })?;
                 read_bounded_source(source, max)?
             }
+            StreamingSupport::ElementStream => {
+                return Err(ProviderError::StructuralFatal(
+                    "element-stream adapter must implement probe_source".into(),
+                ));
+            }
         };
         self.probe(&bytes)
     }
@@ -1834,7 +1839,8 @@ pub trait ProviderAdapter: Send + Sync {
     ///
     /// Default: whole-source formats read a `max_source_size`-capped buffer and
     /// delegate to the byte `parse`. Record-stream adapters **must override**
-    /// this to iterate `for_each_bounded_source_line`; the default refuses
+    /// this to iterate `for_each_bounded_source_line`, and element-stream
+    /// adapters to use `json_stream::stream_json_array`; the default refuses
     /// rather than silently buffering an unbounded transcript.
     fn parse_source(
         &self,
@@ -1843,9 +1849,7 @@ pub trait ProviderAdapter: Send + Sync {
     ) -> Result<ParseReport, ProviderError> {
         let manifest = self.manifest();
         let max = manifest.max_source_size.ok_or_else(|| {
-            ProviderError::StructuralFatal(
-                "record-stream adapter must implement parse_source".into(),
-            )
+            ProviderError::StructuralFatal("streaming adapter must implement parse_source".into())
         })?;
         let bytes = read_bounded_source(source, max)?;
         self.parse(&bytes, sink)
@@ -1854,6 +1858,7 @@ pub trait ProviderAdapter: Send + Sync {
 
 pub mod capability;
 pub mod handoff;
+pub mod json_stream;
 pub mod manifest;
 
 pub use manifest::{
