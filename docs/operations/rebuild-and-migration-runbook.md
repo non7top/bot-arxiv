@@ -223,8 +223,15 @@ The result reports `data.reindexed` (messages written back into FTS) and
   content-column scan into a rowid lookup (O(1)); this is what makes rebuilds
   on large stores fast. `fts_rowid` is part of the `fts_ids` sidecar
   (introduced at schema v3): new catalogs carry the column from the v3 DDL,
-  and catalogs created before it existed gain it via `ensure_fts_ids_rowid`
-  on their next open, with `user_version` unchanged.
+  and catalogs created before it existed gain it in the v21 migration.
+- Since schema v21 the `fts` table is contentless: it keeps the word index but
+  not a second copy of each message text, and search joins `fts_ids` to `fts`
+  by rowid. Whether a source is already indexed is decided from
+  `fts_ids.text_hash`, a digest of the indexed token stream. The v21 migration
+  rewrites the index from the catalog in the same transaction as the version
+  change, so the first open of an older store takes about as long as a rebuild.
+  The database file does not shrink at migration: the freed pages are reused by
+  later writes, and an explicit SQLite `VACUUM` returns them to the file system.
 
 A rebuild **advances the generation**, which invalidates outstanding cursors.
 It does not rewrite catalog payloads, so evidence spans inside payloads are
