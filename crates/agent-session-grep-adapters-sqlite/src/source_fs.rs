@@ -279,9 +279,10 @@ fn sqlite_snapshot(path: &Path) -> PortResult<tempfile::TempPath> {
             "SQLite source exceeds supported snapshot size".into(),
         ));
     }
-    let destination = tempfile::NamedTempFile::new()
-        .map_err(backend)?
-        .into_temp_path();
+    let destination =
+        tempfile::NamedTempFile::new_in(agent_session_grep_ports::sqlite_scratch_dir())
+            .map_err(backend)?
+            .into_temp_path();
     source
         .backup(
             rusqlite::MAIN_DB,

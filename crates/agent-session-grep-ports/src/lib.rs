@@ -1861,7 +1861,7 @@ pub mod manifest;
 
 pub use manifest::{
     AdapterManifest, JSON_FAMILY_MAX_SOURCE_BYTES, SQLITE_MAX_SOURCE_BYTES,
-    STREAM_RECORD_MAX_BYTES, StreamingSupport, manifest_for,
+    STREAM_RECORD_MAX_BYTES, StreamingSupport, manifest_for, sqlite_scratch_dir,
 };
 
 #[cfg(test)]
