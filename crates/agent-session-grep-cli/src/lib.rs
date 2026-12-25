@@ -3458,7 +3458,7 @@ fn stage_with_source(
     source: &dyn agent_session_grep_ports::ReadOnlySource,
     provider_hint: Option<&str>,
 ) -> Result<(StagedBatch, String), CliError> {
-    if source.is_empty() {
+    if source.is_blank().map_err(ProtocolError::from)? {
         return Ok((
             StagedBatch {
                 messages: Vec::new(),
@@ -4714,9 +4714,10 @@ fn ingest_file(
     let snap = capture(path_ref).map_err(ProtocolError::from)?;
     let source = open_snapshot_source(path_ref, &snap).map_err(ProtocolError::from)?;
 
-    // 0 字节源没有 provider/variant 证据：首次见到就是空的源只报 warning，
-    // 不写绑定、scan 行或占位实体；已扫描过的源走诚实空替换（沿用既有绑定）。
-    if source.is_empty() {
+    // A source with no content (0 bytes or only whitespace) has no provider/variant evidence: a source
+    // that is empty on first sight only gets a warning, no binding, scan row or placeholder entity;
+    // an already scanned source takes an honest empty replacement (keeping its existing binding).
+    if source.is_blank().map_err(ProtocolError::from)? {
         let known = store
             .source_fingerprints(&[path.to_string()])
             .map_err(ProtocolError::from)?
@@ -5038,14 +5039,15 @@ fn sync_files_inner(
         let cached_version = cached_scan.map(|(_, _, version)| *version);
         let version_stale = cached_fp.as_deref() == Some(snap.fingerprint.as_str())
             && cached_version != Some(i64::from(PARSER_SEMANTIC_VERSION));
-        // 0 字节源必须先于任何 provider 探测处理：它没有 provider/variant
-        // 证据。首次见到就是空的源只报诊断，不写绑定、scan 行或占位实体；
-        // 已扫描过的源是诚实的整源清空批次，由既有 replacement 推导
-        // tombstone，并沿用已证明的安装绑定。
+        // A blank source (0 bytes or whitespace only) is handled before any provider probe: it has
+        // no provider/variant evidence. One that is blank on first sight only gets a diagnostic, no
+        // binding, scan row or placeholder entity; an already scanned source becomes an honest
+        // whole-source clearing batch whose tombstones come from the existing replacement, keeping
+        // the proven installation binding.
         let mut retained = false;
         let mut empty_cleared = false;
         let mut empty_skipped = false;
-        let (staged, variant) = if source.is_empty() {
+        let (staged, variant) = if source.is_blank().map_err(ProtocolError::from)? {
             let repeat_of_empty =
                 cached_scan.is_some_and(|(stored_len, stored_fp, stored_version)| {
                     *stored_len == Some(0)

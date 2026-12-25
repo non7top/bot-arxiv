@@ -456,6 +456,75 @@ fn context_of_a_session_with_a_broken_line_succeeds_with_a_warning() {
 }
 
 #[test]
+fn claude_transcript_with_many_bad_lines_is_still_indexed() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("claude-bad-lines.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let project = sb.home.join(".claude").join("projects").join("demo");
+    std::fs::create_dir_all(&project).expect("create claude project root");
+    let sid = "22222222-2222-4222-8222-222222222222";
+    let transcript = project.join(format!("{sid}.jsonl"));
+    let valid = format!(
+        r#"{{"type":"user","uuid":"11111111-1111-4111-8111-111111111111","parentUuid":null,"sessionId":"{sid}","timestamp":"2026-08-14T01:00:00.000Z","message":{{"role":"user","content":"survivorneedle prompt"}}}}"#
+    );
+    let body = [
+        "broken line one",
+        "broken line two",
+        "{\"type\":\"user\",\"message\":",
+        "broken line four",
+        "broken line five",
+        valid.as_str(),
+    ]
+    .join("\n");
+    std::fs::write(&transcript, format!("{body}\n")).expect("write transcript");
+
+    let synced = sb.run(&[
+        "--db",
+        &db_s,
+        "--robot",
+        "sync",
+        &transcript.to_string_lossy(),
+    ]);
+    assert!(
+        synced.status.success(),
+        "stdout={} stderr={}",
+        stdout(&synced),
+        stderr(&synced)
+    );
+    let out = sb.run(&["--db", &db_s, "search", "survivorneedle"]);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert!(
+        stdout(&out).contains("show msg_v1_11111111-1111-4111-8111-111111111111"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn whitespace_only_transcript_is_an_empty_source_not_an_error() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("whitespace-only.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let project = sb.home.join(".claude").join("projects").join("demo");
+    std::fs::create_dir_all(&project).expect("create claude project root");
+    let transcript = project.join("22222222-2222-4222-8222-222222222222.jsonl");
+    std::fs::write(&transcript, "  \n\n\t\r\n   \n").expect("write transcript");
+    let path = transcript.to_string_lossy().into_owned();
+
+    for command in ["sync", "ingest"] {
+        let out = sb.run(&["--db", &db_s, "--robot", command, &path]);
+        assert!(
+            out.status.success(),
+            "{command}: stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+    }
+}
+
+#[test]
 fn claude_queued_prompt_is_searchable_once_and_custom_title_names_the_session() {
     let sb = Sandbox::new();
     let db = sb.dir.path().join("claude-queue.db");

@@ -33,9 +33,6 @@ const VARIANT_ID: &str = "codex/rollout-jsonl-v1";
 
 /// probe 判定用的样本窗口大小（前 N 个非空行，RFC-0002 §7 bounded）。
 const SAMPLE_LINE_LIMIT: usize = 16;
-/// 样本窗口内容忍的未解析行数上限：≤ 此值只把置信度降一档并继续（解析阶段
-/// 对破损行逐行跳过并给出诊断），超过才整源拒绝（PRD R2.1）。
-const SAMPLE_BROKEN_TOLERANCE: usize = 3;
 /// 拒绝/诊断消息中列出的行号条数上限（bounded detail）。
 const BAD_LINE_LIST_LIMIT: usize = 5;
 /// 多会话诊断中列出的 session id 条数上限（bounded detail）。
@@ -757,12 +754,12 @@ impl ProviderAdapter for CodexAdapter {
             }
         }
 
-        // A few unparsed lines inside the sample (<= tolerance and at least one parseable line) are no reason to reject
-        // the whole source: continue with confidence lowered one level - the parse stage skips those lines one by one and
-        // reports diagnostics (PRD R2.1). Above the tolerance, or with no parsed line at all (the whole file is garbage
-        // rather than a "rollout with broken lines") -> reject the whole source; the error carries line locators and a repair direction (PRD R2.2).
+        // Unparsed sample lines are no reason to reject the source while at least one line parses: continue with confidence
+        // lowered one level - the parse stage skips those lines one by one and reports diagnostics (PRD R2.1). With no parsed
+        // line at all (the whole file is garbage rather than a "rollout with broken lines") -> reject the whole source;
+        // the error carries line locators and a repair direction (PRD R2.2).
         if !bad_lines.is_empty() {
-            if bad_lines.len() > SAMPLE_BROKEN_TOLERANCE || json_lines == 0 {
+            if json_lines == 0 {
                 return Err(ProviderError::AmbiguousVariant(format!(
                     "not line-delimited JSON: {}/{} sampled lines parsed. {}",
                     json_lines,
@@ -771,7 +768,7 @@ impl ProviderAdapter for CodexAdapter {
                 )));
             }
             unmatched.push(format!(
-                "line(s) {} did not parse - within the sample tolerance (<={SAMPLE_BROKEN_TOLERANCE}), confidence lowered by one level",
+                "line(s) {} did not parse, confidence lowered by one level",
                 list_line_nos(&bad_lines)
             ));
         }
@@ -1242,44 +1239,41 @@ mod tests {
     }
 
     #[test]
-    fn probe_tolerates_broken_line_within_tolerance() {
-        // 1 non-JSON line <= tolerance (3): no whole-source rejection, confidence lowered by one level
-        // （无破损时为 Confirmed → High），并保留 tolerance 证据（PRD R2.1）。
+    fn probe_tolerates_a_broken_line() {
+        // 1 non-JSON line: no whole-source rejection, confidence lowered by one level
+        // (Confirmed -> High when nothing is broken), and the downgrade evidence is kept (PRD R2.1).
         let mut lines: Vec<&str> = SAMPLE.lines().collect();
         lines.insert(1, "this is not json");
         let input = lines.join("\n");
         let r = CodexAdapter::new().probe(input.as_bytes()).unwrap();
         assert_eq!(r.confidence, Confidence::High);
         assert!(
-            r.unmatched_evidence.iter().any(|e| e.contains("tolerance")),
-            "unmatched evidence should explain the tolerance downgrade: {:?}",
+            r.unmatched_evidence
+                .iter()
+                .any(|e| e.contains("did not parse")),
+            "unmatched evidence should explain the downgrade: {:?}",
             r.unmatched_evidence
         );
     }
 
     #[test]
-    fn probe_tolerates_up_to_three_broken_lines() {
-        // Exactly 3 broken lines + at least one parseable line -> still within the tolerance, not rejected.
+    fn probe_accepts_many_broken_lines_while_one_line_parses() {
+        // 4 broken lines + parseable lines: the source is not refused, confidence drops one level.
         let mut lines: Vec<&str> = SAMPLE.lines().collect();
         lines.insert(1, "bad one");
         lines.insert(1, "bad two");
         lines.insert(1, "bad three");
+        lines.insert(1, "bad four");
         let input = lines.join("\n");
         let r = CodexAdapter::new().probe(input.as_bytes()).unwrap();
-        assert_eq!(r.confidence, Confidence::High); // would-be Confirmed → High
+        assert_eq!(r.confidence, Confidence::High); // would-be Confirmed -> High
     }
 
     #[test]
-    fn probe_rejects_broken_lines_beyond_tolerance_with_line_numbers() {
-        // Broken-line count above the tolerance (4 > 3): whole-source rejection, the error carries a "line N" locator
+    fn probe_rejects_a_source_where_no_line_parses_with_line_numbers() {
+        // No sampled line parses: whole-source rejection, the error carries a "line N" locator
         // and a repair direction (PRD R2.2), never a bare error.
-        let input = concat!(
-            "bad one\n",
-            "bad two\n",
-            "bad three\n",
-            "bad four\n",
-            "{\"timestamp\":\"t\",\"type\":\"session_meta\",\"payload\":{\"session_id\":\"s-1\"}}",
-        );
+        let input = concat!("bad one\n", "bad two\n", "bad three\n", "bad four");
         let err = CodexAdapter::new().probe(input.as_bytes()).unwrap_err();
         let ProviderError::AmbiguousVariant(msg) = &err else {
             panic!("expected AmbiguousVariant, got {err:?}");

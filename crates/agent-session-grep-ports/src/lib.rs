@@ -1367,6 +1367,9 @@ pub trait CanonicalEventSink {
     }
 }
 
+/// Largest source [`ReadOnlySource::is_blank`] reads to decide that it holds only whitespace.
+pub const BLANK_SOURCE_SCAN_LIMIT: u64 = 64 * 1024;
+
 /// A fresh, read-only view of one captured source (RFC-0002 §7 bounded ingest).
 ///
 /// Implementations must return a newly positioned reader for every `open`
@@ -1378,6 +1381,25 @@ pub trait ReadOnlySource: Send + Sync {
 
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// True when the source holds no content: zero bytes, or only whitespace (and a BOM).
+    /// A larger source is never blank; only the first [`BLANK_SOURCE_SCAN_LIMIT`] bytes are read.
+    fn is_blank(&self) -> PortResult<bool> {
+        if self.is_empty() {
+            return Ok(true);
+        }
+        if self.len() > BLANK_SOURCE_SCAN_LIMIT {
+            return Ok(false);
+        }
+        let mut bytes = Vec::new();
+        self.open()?
+            .read_to_end(&mut bytes)
+            .map_err(|error| PortError::Backend(format!("source read failed: {error}")))?;
+        Ok(match std::str::from_utf8(&bytes) {
+            Ok(text) => text.trim_start_matches('\u{feff}').trim().is_empty(),
+            Err(_) => false,
+        })
     }
 
     /// Open a fresh reader positioned at the start of the captured range.
@@ -2521,6 +2543,21 @@ mod tests {
             SliceSource::new(b"{\"a\":1}\nTHIS-LINE-IS-TOO-LONG-FOR-THE-LIMIT\n{\"b\":2}\n");
         let sample = read_probe_sample(&source, 16).unwrap();
         assert_eq!(sample, b"{\"a\":1}\n{\"b\":2}\n");
+    }
+
+    #[test]
+    fn is_blank_covers_empty_whitespace_and_bom_only_sources() {
+        assert!(SliceSource::new(b"").is_blank().unwrap());
+        assert!(SliceSource::new(b" \n\t\r\n  \n").is_blank().unwrap());
+        assert!(
+            SliceSource::new("\u{feff}\n \u{a0}\n".as_bytes())
+                .is_blank()
+                .unwrap()
+        );
+        assert!(!SliceSource::new(b"\n{\"a\":1}\n").is_blank().unwrap());
+        assert!(!SliceSource::new(b" \xff \n").is_blank().unwrap());
+        let big = vec![b' '; BLANK_SOURCE_SCAN_LIMIT as usize + 1];
+        assert!(!SliceSource::new(&big).is_blank().unwrap());
     }
 
     #[test]
