@@ -136,17 +136,20 @@ impl ProviderAdapter for OpenCodeAdapter {
             .map_err(sql_error)?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, rusqlite::types::Value>(0)?,
+                    row.get::<_, rusqlite::types::Value>(1)?,
+                ))
             })
             .map_err(sql_error)?;
+        let mut bad_sessions = 0_usize;
         for row in rows {
             let (id, directory) = row.map_err(sql_error)?;
-            if id.trim().is_empty() {
-                return Err(ProviderError::StructuralFatal(
-                    "OpenCode session id is empty".into(),
-                ));
-            }
-            let cwd = directory.filter(|value| !value.trim().is_empty());
+            let Some(id) = text_value(id).filter(|id| !id.trim().is_empty()) else {
+                bad_sessions += 1;
+                continue;
+            };
+            let cwd = text_value(directory).filter(|value| !value.trim().is_empty());
             session_meta.insert(
                 id.clone(),
                 agent_session_grep_ports::ProviderSessionIdentity {
@@ -175,13 +178,24 @@ impl ProviderAdapter for OpenCodeAdapter {
         let rows = stmt
             .query_map([], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    row.get::<_, rusqlite::types::Value>(0)?,
+                    row.get::<_, rusqlite::types::Value>(1)?,
                 ))
             })
             .map_err(sql_error)?;
+        let mut bad_parts = 0_usize;
         for row in rows {
             let (msg_id, text) = row.map_err(sql_error)?;
+            let (Some(msg_id), Some(text)) = (
+                text_value(msg_id),
+                match text {
+                    rusqlite::types::Value::Null => Some(String::new()),
+                    other => text_value(other),
+                },
+            ) else {
+                bad_parts += 1;
+                continue;
+            };
             if !text.is_empty() {
                 parts_by_message.entry(msg_id).or_default().push(text);
             }
@@ -198,17 +212,23 @@ impl ProviderAdapter for OpenCodeAdapter {
         let rows = stmt
             .query_map([], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
+                    row.get::<_, rusqlite::types::Value>(0)?,
+                    row.get::<_, rusqlite::types::Value>(1)?,
                     row.get::<_, rusqlite::types::Value>(2)?,
                 ))
             })
             .map_err(sql_error)?;
+        let mut bad_messages = 0_usize;
+        let mut orphan_messages = 0_usize;
         for row in rows {
             let (msg_id, sess_id, role) = row.map_err(sql_error)?;
-            // A decoded SQL value lacking a textual role is a malformed
+            // A row with a non-text id, session id or role is a malformed
             // provider record, counted as skipped. Prepare/query/row-decoding
             // failures above remain fatal; no backend error is swallowed.
+            let (Some(msg_id), Some(sess_id)) = (text_value(msg_id), text_value(sess_id)) else {
+                bad_messages += 1;
+                continue;
+            };
             let rusqlite::types::Value::Text(role) = role else {
                 report.skipped += 1;
                 report
@@ -226,11 +246,10 @@ impl ProviderAdapter for OpenCodeAdapter {
             if text.trim().is_empty() {
                 continue;
             }
-            let session = session_meta.get(&sess_id).ok_or_else(|| {
-                ProviderError::StructuralFatal(
-                    "OpenCode message references an unknown session".into(),
-                )
-            })?;
+            let Some(session) = session_meta.get(&sess_id) else {
+                orphan_messages += 1;
+                continue;
+            };
             if report.session_native_id.is_none() {
                 report.session_native_id = Some(sess_id.clone());
                 report.session_observation = session.observation.clone();
@@ -257,8 +276,40 @@ impl ProviderAdapter for OpenCodeAdapter {
             report.session_observation.multi_session = true;
             report.session_observation.provider_session_id = MetadataResolution::Ambiguous;
         }
+        for (count, what) in [
+            (
+                bad_sessions,
+                "session row(s) with a NULL, blank or non-text id",
+            ),
+            (
+                bad_parts,
+                "text part row(s) with a non-text message id or text",
+            ),
+            (
+                bad_messages,
+                "message row(s) with a non-text id or session id",
+            ),
+            (
+                orphan_messages,
+                "message(s) that reference an unknown session",
+            ),
+        ] {
+            if count > 0 {
+                report.skipped += count;
+                report
+                    .diagnostics
+                    .push(format!("OpenCode: skipped {count} {what}"));
+            }
+        }
 
         Ok(report)
+    }
+}
+
+fn text_value(value: rusqlite::types::Value) -> Option<String> {
+    match value {
+        rusqlite::types::Value::Text(text) => Some(text),
+        _ => None,
     }
 }
 
@@ -574,6 +625,92 @@ mod tests {
                 "<system-reminder>reminder text</system-reminder>".to_string(),
                 "# AGENTS.md instructions".to_string(),
             ]
+        );
+    }
+
+    fn db_bytes_from_sql(sql: &str) -> Vec<u8> {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(sql).unwrap();
+        let temp_path = std::env::temp_dir().join(format!("asg-test-{}.db", temp_file_suffix()));
+        conn.execute_batch(&format!("VACUUM INTO '{}'", temp_path.display()))
+            .unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&temp_path).unwrap();
+        let _ = std::fs::remove_file(&temp_path);
+        bytes
+    }
+
+    const BAD_ROW_SCHEMA: &str = "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT, time_created INTEGER);
+         CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, data TEXT, time_created INTEGER);
+         INSERT INTO session VALUES ('ses_1', 'test', '/work', 1, 2);";
+
+    #[derive(Default)]
+    struct IdSink {
+        ids: Vec<String>,
+    }
+
+    impl CanonicalEventSink for IdSink {
+        fn emit_message(
+            &mut self,
+            event: MessageEvent<'_>,
+        ) -> agent_session_grep_ports::PortResult<()> {
+            self.ids.push(event.native_id.to_string());
+            Ok(())
+        }
+    }
+
+    fn good_rows(count: usize) -> String {
+        (0..count)
+            .map(|n| {
+                format!(
+                    "INSERT INTO message VALUES ('good_{n}', 'ses_1', '{{\"role\":\"user\"}}', {n}); \
+                     INSERT INTO part VALUES ('gpart_{n}', 'good_{n}', '{{\"type\":\"text\",\"text\":\"good {n}\"}}', {n});"
+                )
+            })
+            .collect()
+    }
+
+    fn assert_good_rows_survive(bad_rows: &str, expected_skipped: usize) {
+        let bytes = db_bytes_from_sql(&format!("{BAD_ROW_SCHEMA}{}{bad_rows}", good_rows(40)));
+        let mut sink = IdSink::default();
+        let report = OpenCodeAdapter::new()
+            .parse(&bytes, &mut sink)
+            .expect("one bad row must not refuse the database");
+        assert_eq!(report.committed, 40, "{:?}", report.diagnostics);
+        assert_eq!(report.skipped, expected_skipped, "{:?}", report.diagnostics);
+        assert!(sink.ids.iter().all(|id| id.starts_with("good_")));
+        assert!(!report.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn parse_skips_a_message_that_references_an_unknown_session() {
+        assert_good_rows_survive(
+            "INSERT INTO message VALUES ('stray', 'ses_gone', '{\"role\":\"user\"}', 99); \
+             INSERT INTO part VALUES ('stray_part', 'stray', '{\"type\":\"text\",\"text\":\"stray\"}', 99);",
+            1,
+        );
+    }
+
+    #[test]
+    fn parse_skips_an_empty_session_id_and_its_messages() {
+        assert_good_rows_survive(
+            "INSERT INTO session VALUES ('', 'blank', '/x', 1, 2); \
+             INSERT INTO message VALUES ('blank_msg', '', '{\"role\":\"user\"}', 99); \
+             INSERT INTO part VALUES ('blank_part', 'blank_msg', '{\"type\":\"text\",\"text\":\"blank\"}', 99);",
+            2,
+        );
+    }
+
+    #[test]
+    fn parse_skips_rows_with_null_or_non_text_keys() {
+        assert_good_rows_survive(
+            "INSERT INTO session VALUES (NULL, 'null id', '/x', 1, 2); \
+             INSERT INTO message VALUES (NULL, 'ses_1', '{\"role\":\"user\"}', 98); \
+             INSERT INTO message VALUES ('null_session', NULL, '{\"role\":\"user\"}', 99); \
+             INSERT INTO part VALUES ('null_part', NULL, '{\"type\":\"text\",\"text\":\"x\"}', 99); \
+             INSERT INTO part VALUES ('numeric_part', 'good_0', '{\"type\":\"text\",\"text\":5}', 99);",
+            5,
         );
     }
 }
