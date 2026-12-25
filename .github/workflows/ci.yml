@@ -182,6 +182,18 @@ jobs:
           if (Test-Path "$PWD/ci-prefix/asg.exe") { throw "uninstall left the asg alias behind" }
           ./scripts/install/uninstall.ps1 -Prefix "$PWD/ci-prefix"
 
+      # Synthetic recall and parse-loss gate against the release binary built
+      # above; fails when a threshold metric is missed.
+      - name: Open-source gate benchmark
+        if: runner.os != 'Windows'
+        run: |
+          python scripts/evidence/open_source_gate_benchmark.py run \
+            --profile ci --workspace . \
+            --output-dir "$RUNNER_TEMP/open-source-gate" \
+            --binary target/release/agent-session-grep
+          python scripts/evidence/open_source_gate_benchmark.py validate-report \
+            "$RUNNER_TEMP/open-source-gate/gate-manifest-ci.json"
+
       # Regression harness self-test runs on synthetic fixtures only; real
       # transcripts are never present in CI.
       - name: Regression harness self-test

@@ -187,10 +187,8 @@ manifest 均已填真实限制，见各 `crates/agent-session-grep-provider-*/sr
 5. 跨正式 target（Windows/Linux/macOS）的 CI 认证——仍缺。`ci.yml` 的 `test` 与
    新增 `installer` job 已配置三平台矩阵（证据行 `IB-CI-INSTALLER-001`），但在
    PR 上跑绿并记录具体 run id 之前只能是 `ci_configured_only`；hosted runner 亦
-   非 clean machine，不构成安装认证。`core-beta-evidence.yml` 的四 target job 现在也
-   纳入 Claude/Codex provider evidence 与 open-source gate benchmark；但最新推送
-   的运行因 GitHub account billing/spending-limit 在首步前失败，尚无 named successful
-   run，因此仍为 `ci_configured_only`。
+   非 clean machine，不构成安装认证。`installer` job 也运行 open-source gate
+   benchmark（recall 与 parse loss 阈值）。
 6. 回滚策略——**部分闭合，仍保持 Proposed**：`docs/adr/ADR-0010-provider-maturity-rollback.md`
    已记录 RFC-0002 §6 的晋级证据、降级触发条件、单源改动顺序、历史恒可检索不变量
    与 owner/approver 责任；CLI `providers`、human/Robot 投影及 MCP `list_providers`

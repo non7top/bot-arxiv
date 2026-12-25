@@ -111,7 +111,7 @@ Owner steps (either one fixes it):
   limit, then re-run any workflow.
 
 After either option, the 4-target `ci.yml` matrix (Windows MSVC / Ubuntu /
-macOS Intel / macOS ARM) plus `core-beta-evidence` and `security-audit` should
+macOS Intel / macOS ARM) plus `security-audit` should
 run. The first named green run unblocks provider Beta promotion (step 4) and
 lets `last_certified_targets` be recorded.
 
