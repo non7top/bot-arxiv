@@ -1,0 +1,12 @@
+Origin: agent-session-grep
+Label: agent-session-grep
+Suite: stable
+Codename: stable
+Architectures: amd64
+Components: main
+Description: agent-session-grep apt repository (sigstore-verified, no GPG signature)
+Date: Fri, 25 Dec 2026 07:39:52 +0000
+SHA256:
+ beb4ef5d5c9754f6781b203c95dbc75223c642f5a31ce5c2f906d9ef80cc1052 750 Packages
+ ec0bc12b67020ee373592c82263772087e24fb947eec95bf170c58c4325c616d 504 Packages.gz
+ 440246c598b81b8f008a7015c9e9841b93ec17c9ee4a24eec522678617a671e4 584 Packages.xz

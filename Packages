@@ -1,0 +1,19 @@
+Package: agent-session-grep
+Version: 0.3.0
+Architecture: amd64
+Maintainer: non7top <non7top@users.noreply.github.com>
+Installed-Size: 8336
+Depends: libc6 (>= 2.35), libgcc-s1
+Filename: ./agent-session-grep_0.3.0_amd64.deb
+Size: 2784326
+MD5sum: 93721b74a2fd358e9195375d1d61e88b
+SHA1: e0b0b0f17db718d24d665807189d755bab332d10
+SHA256: 89b6f018a1e25219bab9b8caac0bcf14d239b8be89a8fe7d65898cd15bd7af1d
+Section: utils
+Priority: optional
+Homepage: https://github.com/non7top/bot-arxiv
+Description: search local AI coding-agent session transcripts
+ Indexes the session transcripts of AI coding agents into a local SQLite
+ database and searches them from a CLI, an MCP server or a loopback web UI.
+ Installs the agent-session-grep command and its asg alias.
+
