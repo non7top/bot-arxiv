@@ -577,6 +577,116 @@ fn context_of_a_session_with_a_broken_line_succeeds_with_a_warning() {
 }
 
 #[test]
+fn context_notes_count_skipped_cut_and_duplicate_sources_and_mark_unrecorded_ones() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("source-notes.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let logs_of = |id: &str| {
+        let logs = sb
+            .home
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain")
+            .join(id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).expect("create antigravity logs dir");
+        logs
+    };
+    let user = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-08-14T01:00:00Z","content":"a question"}"#;
+    let cut = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-08-14T01:00:01Z","content":"an answer","thinking":"long\n<truncated 4 chars>\ntail","truncated_fields":["thinking"]}"#;
+    let broken = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"cut off"#;
+
+    let lossy_id = "11111111-2222-4333-8444-555555555555";
+    let lossy = logs_of(lossy_id).join("transcript.jsonl");
+    std::fs::write(&lossy, format!("{user}\n{cut}\n{broken}\n")).expect("write lossy transcript");
+
+    let copied_id = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    let copied_dir = logs_of(copied_id);
+    let clean = format!("{user}\n");
+    let copied = [
+        copied_dir.join("transcript.jsonl"),
+        copied_dir.join("transcript.copy.jsonl"),
+    ];
+    for path in &copied {
+        std::fs::write(path, &clean).expect("write copy");
+    }
+
+    let mut sync_args = vec!["--db", db_s.as_str(), "--robot", "sync"];
+    let paths: Vec<String> = std::iter::once(&lossy)
+        .chain(copied.iter())
+        .map(|path| path.to_string_lossy().into_owned())
+        .collect();
+    sync_args.extend(paths.iter().map(String::as_str));
+    let synced = sb.run(&sync_args);
+    assert!(
+        synced.status.success(),
+        "stdout={} stderr={}",
+        stdout(&synced),
+        stderr(&synced)
+    );
+
+    let notes_of = |id: &str| -> serde_json::Value {
+        let session: String = rusqlite::Connection::open(&db)
+            .expect("open catalog")
+            .query_row(
+                "SELECT mp.session_id FROM message_placements mp
+                 JOIN source_placement_membership sp ON sp.placement_id = mp.placement_id
+                 WHERE sp.source_path LIKE ?1 LIMIT 1",
+                [format!("%{id}%")],
+                |row| row.get(0),
+            )
+            .expect("a session placement");
+        let context = sb.run(&[
+            "--db", &db_s, "--robot", "context", "--policy", "full", &session,
+        ]);
+        assert!(
+            context.status.success(),
+            "stdout={} stderr={}",
+            stdout(&context),
+            stderr(&context)
+        );
+        let frame = serde_json::from_str::<serde_json::Value>(
+            stdout(&context).lines().next().expect("context output"),
+        )
+        .expect("context json");
+        frame["data"]["source_notes"].clone()
+    };
+
+    assert_eq!(
+        notes_of(lossy_id),
+        serde_json::json!({
+            "sources": 1, "recorded": 1, "skipped_records": 1, "truncated_fields": 1,
+            "duplicate_sources": 0, "partial_sources": 1
+        })
+    );
+    assert_eq!(
+        notes_of(copied_id),
+        serde_json::json!({
+            "sources": 2, "recorded": 2, "skipped_records": 0, "truncated_fields": 0,
+            "duplicate_sources": 1, "partial_sources": 0
+        })
+    );
+
+    // Rows scanned before the facts were kept: unknown, not zero.
+    rusqlite::Connection::open(&db)
+        .expect("open catalog")
+        .execute(
+            "UPDATE source_scans SET skipped_records = NULL, truncated_fields = NULL",
+            [],
+        )
+        .expect("forget the facts");
+    assert_eq!(
+        notes_of(lossy_id),
+        serde_json::json!({
+            "sources": 1, "recorded": 0, "skipped_records": 0, "truncated_fields": 0,
+            "duplicate_sources": 0, "partial_sources": 1
+        })
+    );
+}
+
+#[test]
 fn sessions_lists_newest_activity_first_with_filters_and_paging() {
     let sb = Sandbox::new();
     let db = sb.dir.path().join("sessions.db");

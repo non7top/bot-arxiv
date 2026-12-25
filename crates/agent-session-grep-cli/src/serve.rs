@@ -1923,6 +1923,63 @@ mod tests {
         }
     }
 
+    /// Strings picked at render time (`t('key')`) are not in the markup, so the test above
+    /// cannot see them: a key present in one dictionary only shows the other language's
+    /// text or the bare key.
+    #[test]
+    fn embedded_ui_translates_every_key_the_script_looks_up() {
+        let zh_start = WEB_UI_HTML.find("  zh: {").expect("zh dictionary");
+        let en_start = WEB_UI_HTML.find("  en: {").expect("en dictionary");
+        let zh = &WEB_UI_HTML[zh_start..en_start];
+        let en_end = WEB_UI_HTML[en_start..]
+            .find("\n};")
+            .expect("dictionary terminator");
+        let en = &WEB_UI_HTML[en_start..en_start + en_end];
+
+        let mut looked_up = 0;
+        for (index, marker) in WEB_UI_HTML.match_indices("t('") {
+            let preceded_by_word = WEB_UI_HTML[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            let rest = &WEB_UI_HTML[index + marker.len()..];
+            let key = &rest[..rest.find('\'').expect("unterminated t() key")];
+            if preceded_by_word || key.is_empty() {
+                continue;
+            }
+            looked_up += 1;
+            assert!(zh.contains(&format!("{key}:")), "zh missing i18n key {key}");
+            assert!(en.contains(&format!("{key}:")), "en missing i18n key {key}");
+        }
+        assert!(looked_up >= 10, "expected the script to look up i18n keys");
+    }
+
+    /// The source notes come from the context response and are cleared whenever the
+    /// conversation is cleared, or a closed session would keep another one's counts.
+    #[test]
+    fn embedded_ui_shows_source_notes_and_clears_them_with_the_conversation() {
+        let render = ui_slice("function renderSourceNotes(", "\n}");
+        for field in [
+            "skipped_records",
+            "truncated_fields",
+            "duplicate_sources",
+            "recorded < notes.sources",
+        ] {
+            assert!(render.contains(field), "notes must use {field}: {render}");
+        }
+        let refresh = ui_slice("async function refreshContext(", "\n}");
+        assert!(
+            refresh.contains("renderSourceNotes(payload(body).source_notes)")
+                && refresh.contains("renderSourceNotes(null)"),
+            "refreshContext must fill and reset the notes: {refresh}"
+        );
+        let close = ui_slice("function closeContext(", "\n}");
+        assert!(
+            close.contains("renderSourceNotes(null)"),
+            "closing must clear the notes: {close}"
+        );
+    }
+
     /// The source text between `anchor` and the first following `terminator`.
     /// Pins a behaviour to the handler that has to implement it: a bare
     /// whole-file `contains` passes when the required call sits anywhere at all,
