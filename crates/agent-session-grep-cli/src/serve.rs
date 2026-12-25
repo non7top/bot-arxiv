@@ -799,6 +799,7 @@ pub fn route_request(
             | "/api/status"
             | "/api/search"
             | "/api/projection/search"
+            | "/api/sessions"
             | "/api/context"
             | "/api/handoff"
             | "/api/providers"
@@ -868,6 +869,16 @@ const WEB_SEARCH_PARAMETERS: &[&str] = &[
     "sidechain",
     "tool_kind",
     "tool_name",
+];
+
+const WEB_SESSIONS_PARAMETERS: &[&str] = &[
+    "limit",
+    "max_bytes",
+    "cursor",
+    "provider",
+    "since",
+    "until",
+    "repo",
 ];
 
 fn request_args(req: &HttpRequest) -> Result<Vec<String>, HttpResponse> {
@@ -944,6 +955,34 @@ fn request_args(req: &HttpRequest) -> Result<Vec<String>, HttpResponse> {
                     }
                 }
             }
+            Ok(args)
+        }
+        "/api/sessions" => {
+            let parameters = req.query_pairs()?;
+            let mut seen = std::collections::BTreeSet::new();
+            for (name, parameter) in &parameters {
+                if !WEB_SESSIONS_PARAMETERS.contains(&name.as_str())
+                    || (name != "provider" && !seen.insert(name.as_str()))
+                    || parameter.trim().is_empty()
+                {
+                    return Err(fixed_error(
+                        400,
+                        "invalid_request",
+                        "unknown, duplicate or empty sessions parameter",
+                    ));
+                }
+                check_argv_value(name, parameter)?;
+            }
+            let mut args = vec!["sessions".to_string()];
+            append_value_flag(&mut args, "--max-items", value("limit")?);
+            append_value_flag(&mut args, "--max-bytes", value("max_bytes")?);
+            append_value_flag(&mut args, "--cursor", value("cursor")?);
+            for (_, provider) in parameters.iter().filter(|(name, _)| name == "provider") {
+                append_value_flag(&mut args, "--provider", Some(provider.clone()));
+            }
+            append_value_flag(&mut args, "--since", value("since")?);
+            append_value_flag(&mut args, "--until", value("until")?);
+            append_value_flag(&mut args, "--repo", value("repo")?);
             Ok(args)
         }
         "/api/context" => {
@@ -1465,6 +1504,60 @@ mod tests {
     }
 
     #[test]
+    fn sessions_route_forwards_filters_and_rejects_unknown_parameters() {
+        let request = authorized(
+            "GET",
+            "/api/sessions?limit=5&max_bytes=4096&cursor=c&provider=claude&provider=codex\
+             &since=1d&until=1h&repo=github.com/synthetic-owner/synthetic-repo",
+        );
+        let args = request_args(&request).unwrap_or_else(|response| panic!("{}", response.body));
+        assert_eq!(args[0], "sessions");
+        for expected in [
+            ["--max-items", "5"],
+            ["--max-bytes", "4096"],
+            ["--cursor", "c"],
+            ["--provider", "claude"],
+            ["--provider", "codex"],
+            ["--since", "1d"],
+            ["--until", "1h"],
+            ["--repo", "github.com/synthetic-owner/synthetic-repo"],
+        ] {
+            assert!(
+                args.windows(2).any(|pair| pair == expected),
+                "missing {expected:?} in {args:?}"
+            );
+        }
+        for bad in [
+            "/api/sessions?q=needle",
+            "/api/sessions?limit=5&limit=6",
+            "/api/sessions?repo=",
+            "/api/sessions?cursor=--provider",
+        ] {
+            assert!(
+                request_args(&authorized("GET", bad)).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn sessions_route_answers_with_the_session_list_envelope() {
+        let store = SqliteStore::open_in_memory().expect("store");
+        let response = route_request(
+            &authorized("GET", "/api/sessions?limit=3"),
+            TEST_TOKEN,
+            "test.db",
+            false,
+            &store,
+        );
+        assert_eq!(response.status, 200, "{}", response.body);
+        let body: serde_json::Value = serde_json::from_str(&response.body).expect("json body");
+        assert_eq!(body["command"], "sessions");
+        assert_eq!(body["data"]["sessions"], serde_json::json!([]));
+        assert_eq!(body["page"]["has_more"], false);
+    }
+
+    #[test]
     fn search_forwards_budget_facets_and_every_provider_value() {
         let request = authorized(
             "GET",
@@ -1762,6 +1855,7 @@ mod tests {
             "/api/status",
             "/api/providers",
             "/api/search",
+            "/api/sessions",
             "/api/show",
             "/api/context",
             "/api/handoff",
