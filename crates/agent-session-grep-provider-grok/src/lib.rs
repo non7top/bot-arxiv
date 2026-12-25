@@ -399,6 +399,7 @@ impl ProviderAdapter for GrokBuildAdapter {
             ));
         }
 
+        lines.report_oversized(&mut report);
         Ok(report)
     }
 }

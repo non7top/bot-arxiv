@@ -281,6 +281,7 @@ impl ProviderAdapter for KimiCodeAdapter {
             }
         }
 
+        lines.report_oversized(&mut report);
         Ok(report)
     }
 }
