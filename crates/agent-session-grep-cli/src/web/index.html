@@ -177,6 +177,9 @@ input[type="number"] { width: 76px; }
   overflow: hidden; color: var(--text-dim); font-size: 0.83rem; line-height: 1.45; }
 .hit.active .hit-text { color: var(--text); }
 .hit-session { margin-top: 5px; font: 11px var(--mono); color: var(--text-mute); }
+.hit-title { margin-top: 5px; color: var(--text); font-size: 0.86rem; line-height: 1.4;
+  overflow-wrap: anywhere; }
+.msg.focus { outline: 2px solid var(--link); outline-offset: 4px; border-radius: var(--radius-md); }
 .sidebar-foot { flex: none; padding: 8px 12px; border-top: 1px solid var(--line); }
 
 /* ─── Detail pane ───────────────────────────────────────────────────────── */
@@ -279,6 +282,7 @@ pre.preview { margin: 0 16px 20px; max-height: 40vh; overflow: auto; padding: 12
     <div class="topbar-spacer"></div>
     <div id="status" class="status" role="status"></div>
     <button id="searchButton" class="btn primary" type="button" data-i18n="searchGo" style="flex:none"></button>
+    <button id="sessionsButton" class="btn" type="button" data-i18n="sessionsGo" style="flex:none"></button>
     <button id="langToggle" type="button" title="中文 / English">中 / EN</button>
     <button id="themeToggle" class="icon-btn" type="button" title="Theme">
       <svg id="themeSun" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -370,6 +374,13 @@ const I18N = {
     queryLabel: '搜索查询',
     searchPlaceholder: '搜索消息、决策、报错……',
     searchGo: '搜索',
+    sessionsGo: '会话列表',
+    sessionsLoading: '正在加载会话列表…',
+    sessionsTitle: '会话',
+    noSessions: '没有符合条件的会话。',
+    sessionsFailed: '会话列表加载失败：',
+    messageCount: '{n} 条消息',
+    untitled: '(无标题)',
     searchLoading: '正在搜索…',
     searchChanged: '搜索条件已更改，请重新搜索。',
     queryRequired: '请输入搜索内容。',
@@ -431,6 +442,13 @@ const I18N = {
     queryLabel: 'Search query',
     searchPlaceholder: 'Search messages, decisions, errors…',
     searchGo: 'Search',
+    sessionsGo: 'Sessions',
+    sessionsLoading: 'Loading sessions…',
+    sessionsTitle: 'Sessions',
+    noSessions: 'No sessions match these filters.',
+    sessionsFailed: 'Could not list sessions: ',
+    messageCount: '{n} messages',
+    untitled: '(untitled)',
     searchLoading: 'Searching…',
     searchChanged: 'Search criteria changed. Run the search again.',
     queryRequired: 'Enter a search query.',
@@ -574,6 +592,10 @@ let activeHit = null;
 let lastHits = [];
 let lastError = '';
 let searchSignature = '';
+/* The sidebar shows either search hits or the session list; both share the
+   paging cursor, the request slot and the load-more button. */
+let listMode = 'search';
+let lastSessions = [];
 const requests = { search: null, context: null, preview: null, init: null };
 const feedbackState = { search: null, context: null };
 
@@ -605,12 +627,14 @@ function setSearchBusy(busy) {
   document.getElementById('loadMore').disabled = busy || !nextCursor;
 }
 function invalidateSearch(messageKey = '') {
-  const hadSearch = Boolean(lastQuery || requests.search || (messageKey && feedbackState.search && feedbackState.search.key === messageKey));
+  const hadSearch = Boolean(lastQuery || lastSessions.length || requests.search || (messageKey && feedbackState.search && feedbackState.search.key === messageKey));
   cancelRequest('search');
   nextCursor = null;
   searchSignature = '';
   lastQuery = '';
   lastHits = [];
+  lastSessions = [];
+  listMode = 'search';
   lastError = '';
   clear(document.getElementById('results'));
   text(document.getElementById('resultMeta'), '');
@@ -789,6 +813,110 @@ async function doSearch(cursor) {
   }
 }
 
+function sessionParams() {
+  const params = new URLSearchParams({ limit: document.getElementById('limit').value });
+  for (const [id, name] of [['provider', 'provider'], ['maxBytes', 'max_bytes'], ['repo', 'repo'], ['since', 'since'], ['until', 'until']]) {
+    const value = document.getElementById(id).value.trim();
+    if (value) params.set(name, value);
+  }
+  return params;
+}
+
+async function doSessions(cursor) {
+  for (const id of ['limit', 'maxBytes']) {
+    const control = document.getElementById(id);
+    if (!control.checkValidity()) {
+      invalidateSearch();
+      setFeedback('search', 'filterInvalid', '', true);
+      control.reportValidity();
+      return;
+    }
+  }
+  const params = sessionParams();
+  const signature = 'sessions?' + params.toString();
+  if (cursor && (listMode !== 'sessions' || signature !== searchSignature)) { invalidateSearch('searchChanged'); return; }
+  if (cursor && (requests.search || cursor !== nextCursor)) return;
+  if (!cursor) {
+    invalidateSearch();
+    listMode = 'sessions';
+    searchSignature = signature;
+  } else params.set('cursor', cursor);
+  const controller = beginRequest('search');
+  nextCursor = null;
+  setSearchBusy(true);
+  setFeedback('search', 'sessionsLoading');
+  try {
+    const body = await api('/api/sessions?' + params, controller.signal);
+    if (!currentRequest('search', controller)) return;
+    const sessions = payload(body).sessions || [];
+    lastSessions = cursor ? lastSessions.concat(sessions) : sessions;
+    lastError = '';
+    renderSessions(sessions, Boolean(cursor));
+    nextCursor = (body.page && body.page.has_more && body.page.next_cursor) || null;
+    text(document.getElementById('resultMeta'), t('sessionsTitle') + ' · ' + lastSessions.length);
+    setFeedback('search', '', (body.warnings || []).join(' '));
+  } catch (error) {
+    if (!currentRequest('search', controller) || error.name === 'AbortError' || error.message === 'unauthorized') return;
+    lastSessions = [];
+    nextCursor = null;
+    text(document.getElementById('resultMeta'), '');
+    setFeedback('search', 'sessionsFailed', error.message, true);
+    renderError(error.message);
+  } finally {
+    if (currentRequest('search', controller)) {
+      requests.search = null;
+      setSearchBusy(false);
+    }
+  }
+}
+
+function renderSessions(sessions, append) {
+  const results = document.getElementById('results');
+  if (!append) clear(results);
+  if (!sessions.length && !append) {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    text(empty, t('noSessions'));
+    results.appendChild(empty);
+    return;
+  }
+  const line = (className, value, title) => {
+    const node = document.createElement('div');
+    node.className = className;
+    text(node, value);
+    if (title) node.title = title;
+    return node;
+  };
+  for (const session of sessions) {
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'hit' + (activeSession === session.id ? ' active' : '');
+    card.title = session.id;
+    const head = document.createElement('div');
+    head.className = 'hit-head';
+    const when = document.createElement('span');
+    text(when, session.last_timestamp || '');
+    const provider = document.createElement('span');
+    provider.className = 'hit-score';
+    text(provider, session.provider || '');
+    head.append(when, provider);
+    card.append(head, line('hit-title', session.title || t('untitled')));
+    const place = [session.repo, session.working_directory].filter(Boolean).join(' · ');
+    if (place) card.appendChild(line('hit-session', place));
+    const facts = [];
+    if (session.message_count != null) facts.push(t('messageCount', { n: session.message_count }));
+    if (session.first_timestamp) facts.push(session.first_timestamp);
+    if (facts.length) card.appendChild(line('hit-session', facts.join(' · ')));
+    card.addEventListener('click', () => {
+      activeHit = null;
+      for (const other of results.children) other.classList.remove('active');
+      card.classList.add('active');
+      loadContext(session.id);
+    });
+    results.appendChild(card);
+  }
+}
+
 function renderError(message) {
   lastError = message;
   const node = document.createElement('div');
@@ -888,6 +1016,7 @@ async function refreshContext() {
     if (!currentRequest('context', controller) || activeSession !== session) return;
     const messages = payload(body).messages || [];
     clear(container);
+    let focusNode = null;
     for (const message of messages) {
       const source = message.payload || {};
       const role = source.role || 'message';
@@ -900,6 +1029,15 @@ async function refreshContext() {
       text(badge, role);
       head.appendChild(badge);
       const entityId = message.message_id || message.id || '';
+      if (typeof source.timestamp === 'string' && source.timestamp) {
+        const when = document.createElement('span');
+        text(when, source.timestamp);
+        head.appendChild(when);
+      }
+      if (entityId && entityId === activeHit) {
+        item.classList.add('focus');
+        focusNode = item;
+      }
       if (entityId) {
         const show = document.createElement('button');
         show.type = 'button'; show.className = 'btn';
@@ -920,6 +1058,7 @@ async function refreshContext() {
       text(empty, t('noMessages'));
       container.appendChild(empty);
     }
+    if (focusNode) focusNode.scrollIntoView({ block: 'center' });
     setFeedback('context', '', (body.warnings || []).join(' '));
   } catch (error) {
     if (!currentRequest('context', controller) || activeSession !== session || error.name === 'AbortError' || error.message === 'unauthorized') return;
@@ -994,6 +1133,7 @@ document.getElementById('langToggle').addEventListener('click', () => {
      `show` buttons — so those regions must be rendered again or the toggle
      leaves the page half-translated. */
   if (lastError) renderError(lastError);
+  else if (listMode === 'sessions') renderSessions(lastSessions, false);
   else if (lastQuery) renderHits(lastHits, false);
   if (activeSession) loadContext(activeSession);
   init();
@@ -1004,7 +1144,12 @@ for (const id of ['query', 'mode', 'limit', 'includeSystem', 'groupBySession', .
   document.getElementById(id).addEventListener('input', () => invalidateSearch('searchChanged'));
   document.getElementById(id).addEventListener('change', () => invalidateSearch('searchChanged'));
 }
-document.getElementById('loadMore').addEventListener('click', () => { if (nextCursor) doSearch(nextCursor); });
+document.getElementById('sessionsButton').addEventListener('click', () => doSessions());
+document.getElementById('loadMore').addEventListener('click', () => {
+  if (!nextCursor) return;
+  if (listMode === 'sessions') doSessions(nextCursor);
+  else doSearch(nextCursor);
+});
 document.getElementById('handoff').addEventListener('click', previewHandoff);
 document.getElementById('refreshContext').addEventListener('click', refreshContext);
 document.getElementById('resumePreview').addEventListener('click', previewResume);
