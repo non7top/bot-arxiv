@@ -3534,7 +3534,10 @@ fn stage_with_source(
 
 /// Fills the resume metadata an Antigravity transcript does not carry (see `antigravity_sidecar`).
 fn enrich_staged(path: &str, variant: &str, staged: &mut StagedBatch) {
-    if variant.split('/').next() != Some("antigravity") {
+    // The prompt-history variant names its own sessions and message ids.
+    if variant.split('/').next() != Some("antigravity")
+        || variant == agent_session_grep_provider_antigravity::HISTORY_VARIANT_ID
+    {
         return;
     }
     let conversation =
@@ -3636,7 +3639,7 @@ const PROVIDER_DISCOVERY_ROOTS: &[(&str, &str, &str)] = &[
     ("codex", ".codex/sessions", "jsonl"),
     ("openclaw", ".openclaw/agents", "jsonl"),
     ("tencent-codebuddy", ".codebuddy/projects", "jsonl"),
-    ("antigravity", ".gemini/antigravity-cli/brain", "jsonl"),
+    ("antigravity", ".gemini/antigravity-cli", "jsonl"),
     // OpenCode 的源是单个 SQLite DB。`opencode.db-wal` / `-shm` 旁文件的
     // extension 是 `db-wal` / `db-shm`（最后一个点之后），精确匹配 `db` 天然把
     // 它们排除；实测忽略 WAL 不会少读任何行（session/message/part 计数与带
@@ -4050,6 +4053,11 @@ fn sync_discover(
         let mut complete = !roots.is_empty();
         if let Some(extension) = extension {
             for root in roots.into_values() {
+                // A registered single-file root (Antigravity prompt history) is found by the
+                // default root's scan; it is not a directory to walk.
+                if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_file()) {
+                    continue;
+                }
                 let (found, root_complete) =
                     discover_provider_sources(&root, extension, discovery_chunk_parents(&pid));
                 for path in found {
@@ -4402,7 +4410,10 @@ fn staged_to_source_with_provider_namespace(
         session_members
             .entry(session_key.clone())
             .or_insert_with(|| (session_id.clone(), Vec::new(), BTreeSet::new()));
+        // A supplementary source adds messages to a session another source describes; its
+        // own claim would have to equal that source's claim exactly or resume turns ambiguous.
         if provider_id != "empty"
+            && variant != agent_session_grep_provider_antigravity::HISTORY_VARIANT_ID
             && let Some(observation) = observation
         {
             let claim =
@@ -4420,7 +4431,9 @@ fn staged_to_source_with_provider_namespace(
         }
         message_session_ids.push(session_id);
     }
-    if staged.messages.is_empty() {
+    if staged.messages.is_empty()
+        && variant != agent_session_grep_provider_antigravity::HISTORY_VARIANT_ID
+    {
         let session_key = fallback_session_id.as_str().to_string();
         session_members.insert(
             session_key.clone(),
