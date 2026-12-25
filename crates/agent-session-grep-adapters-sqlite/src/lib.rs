@@ -712,6 +712,30 @@ fn resume_claim_value(claim: &SourceResumeClaim) -> serde_json::Value {
     })
 }
 
+/// First-user-message characters read once per Session rebuild; the title and the search
+/// text each cut it to their own limit.
+const FIRST_USER_TEXT_CHARS: usize = if SESSION_TITLE_SOURCE_CHARS > SESSION_SEARCH_FIELD_CHARS {
+    SESSION_TITLE_SOURCE_CHARS
+} else {
+    SESSION_SEARCH_FIELD_CHARS
+};
+
+/// Stored `fts_ids.id_json` and fts row (`id`, `text`) of one wire id.
+type StoredFtsIdentity = (String, Option<(String, String)>);
+
+/// Entity whose fts row must be rewritten, with its id JSON and indexed tokens (Messages only).
+type StaleFtsEntry<'a> = (&'a (StableId, Vec<u8>, String), String, Option<String>);
+
+/// One placement of a Session with the message timestamp and its instant sort key.
+struct TimelineRow {
+    message_id: String,
+    document_id: String,
+    source_ordinal: i64,
+    placement_id: String,
+    timestamp: Option<String>,
+    key: Option<Vec<u8>>,
+}
+
 /// One derived `session_activity` row (schema v20).
 struct SessionActivityRow {
     provider_id: Option<String>,
@@ -2695,7 +2719,8 @@ impl SqliteStore {
             .collect::<Result<_, _>>()
             .map_err(backend)?;
         for session in sessions {
-            if let Some(activity) = Self::session_activity_facts(conn, &session)? {
+            let timeline = Self::session_timeline(conn, &session)?;
+            if let Some(activity) = Self::session_activity_facts(conn, &session, &timeline)? {
                 conn.execute(
                     "INSERT OR REPLACE INTO session_activity(
                          session_wire, provider_id, first_ts, last_ts, last_key, message_count
@@ -5409,15 +5434,55 @@ impl SqliteStore {
         candidates: &BTreeSet<String>,
     ) -> PortResult<BTreeMap<String, StoredPlacement>> {
         let conn = self.conn.borrow();
-        let ids: Vec<String> = candidates.iter().cloned().collect();
+        let ids: Vec<&str> = candidates.iter().map(String::as_str).collect();
         let mut placements = BTreeMap::new();
-        for chunk in chunk_ids(&ids) {
+        Self::stored_placements_matching(&conn, "placement_id", &ids, &mut placements)?;
+        Ok(placements)
+    }
+
+    /// 只读取候选 placement 的边行。
+    fn stored_edges_for(
+        &self,
+        candidates: &BTreeSet<String>,
+    ) -> PortResult<BTreeMap<String, StoredEdge>> {
+        let conn = self.conn.borrow();
+        let ids: Vec<&str> = candidates.iter().map(String::as_str).collect();
+        Self::stored_edges_matching(&conn, &ids)
+    }
+
+    /// 测试专用：整表读取（生产提交路径只读候选 id，见 §Batch-scoped commit state）。
+    #[cfg(test)]
+    fn stored_placements(&self) -> PortResult<BTreeMap<String, StoredPlacement>> {
+        let conn = self.conn.borrow();
+        Self::stored_placements_from(&conn)
+    }
+
+    /// 测试专用：整表读取（生产提交路径只读候选 id）。
+    #[cfg(test)]
+    fn stored_edges(&self) -> PortResult<BTreeMap<String, StoredEdge>> {
+        let conn = self.conn.borrow();
+        Self::stored_edges_from(&conn)
+    }
+
+    /// Add the placements whose `column` (`placement_id`, `message_id` or `session_id`, all
+    /// indexed) is in `ids` to `placements`, keyed by placement id.
+    fn stored_placements_matching(
+        conn: &Connection,
+        column: &'static str,
+        ids: &[&str],
+        placements: &mut BTreeMap<String, StoredPlacement>,
+    ) -> PortResult<()> {
+        debug_assert!(matches!(
+            column,
+            "placement_id" | "message_id" | "session_id"
+        ));
+        for chunk in chunk_ids(ids) {
             let placeholders = in_placeholders(chunk.len());
             let mut stmt = conn
                 .prepare(&format!(
                     "SELECT placement_id, session_id, document_id, message_id,
                             source_ordinal, is_sidechain, byte_start, byte_end
-                     FROM message_placements WHERE placement_id IN ({placeholders})"
+                     FROM message_placements WHERE {column} IN ({placeholders})"
                 ))
                 .map_err(backend)?;
             let rows = stmt
@@ -5442,10 +5507,10 @@ impl SqliteStore {
                     message_id,
                     ordinal,
                     sidechain,
-                    start,
-                    end,
+                    byte_start,
+                    byte_end,
                 ) = row.map_err(backend)?;
-                let span = match (start, end) {
+                let span = match (byte_start, byte_end) {
                     (None, None) => None,
                     (Some(start), Some(end)) => Some((
                         u64::try_from(start).map_err(backend)?,
@@ -5470,18 +5535,16 @@ impl SqliteStore {
                 );
             }
         }
-        Ok(placements)
+        Ok(())
     }
 
-    /// 只读取候选 placement 的边行。
-    fn stored_edges_for(
-        &self,
-        candidates: &BTreeSet<String>,
+    /// Edges of the given child placements, keyed by child placement id.
+    fn stored_edges_matching(
+        conn: &Connection,
+        child_placement_ids: &[&str],
     ) -> PortResult<BTreeMap<String, StoredEdge>> {
-        let conn = self.conn.borrow();
-        let ids: Vec<String> = candidates.iter().cloned().collect();
         let mut edges = BTreeMap::new();
-        for chunk in chunk_ids(&ids) {
+        for chunk in chunk_ids(child_placement_ids) {
             let placeholders = in_placeholders(chunk.len());
             let mut stmt = conn
                 .prepare(&format!(
@@ -5493,42 +5556,23 @@ impl SqliteStore {
                 .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, String>(3)?,
+                        StoredEdge {
+                            parent_message_id: row.get(1)?,
+                            parent_native_id: row.get(2)?,
+                            relation: row.get(3)?,
+                        },
                     ))
                 })
                 .map_err(backend)?;
             for row in rows {
-                let (child, parent_message_id, parent_native_id, relation) =
-                    row.map_err(backend)?;
-                edges.insert(
-                    child,
-                    StoredEdge {
-                        parent_message_id,
-                        parent_native_id,
-                        relation,
-                    },
-                );
+                let (child, edge) = row.map_err(backend)?;
+                edges.insert(child, edge);
             }
         }
         Ok(edges)
     }
 
-    /// 测试专用：整表读取（生产提交路径只读候选 id，见 §Batch-scoped commit state）。
     #[cfg(test)]
-    fn stored_placements(&self) -> PortResult<BTreeMap<String, StoredPlacement>> {
-        let conn = self.conn.borrow();
-        Self::stored_placements_from(&conn)
-    }
-
-    /// 测试专用：整表读取（生产提交路径只读候选 id）。
-    #[cfg(test)]
-    fn stored_edges(&self) -> PortResult<BTreeMap<String, StoredEdge>> {
-        let conn = self.conn.borrow();
-        Self::stored_edges_from(&conn)
-    }
-
     fn stored_placements_from(conn: &Connection) -> PortResult<BTreeMap<String, StoredPlacement>> {
         let mut stmt = conn
             .prepare(
@@ -5661,6 +5705,7 @@ impl SqliteStore {
         Ok(usages)
     }
 
+    #[cfg(test)]
     fn stored_edges_from(conn: &Connection) -> PortResult<BTreeMap<String, StoredEdge>> {
         let mut stmt = conn
             .prepare(
@@ -5766,20 +5811,23 @@ impl SqliteStore {
                      FROM source_membership",
                 )
                 .map_err(backend)?;
+            // Most rows belong to other sources: test the borrowed id before allocating.
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((
+                    if !candidate_entities.contains(row.get_ref(1)?.as_str()?) {
+                        return Ok(None);
+                    }
+                    Ok(Some((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, Option<String>>(2)?,
-                    ))
+                    )))
                 })
                 .map_err(backend)?;
             for row in rows {
-                let (source_path, entity_id, document_id) = row.map_err(backend)?;
-                if !candidate_entities.contains(&entity_id) {
+                let Some((source_path, entity_id, document_id)) = row.map_err(backend)? else {
                     continue;
-                }
+                };
                 claimers_by_entity
                     .entry(entity_id.clone())
                     .or_default()
@@ -5806,16 +5854,28 @@ impl SqliteStore {
                 .map_err(backend)?;
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((
+                    let mut touches_candidate = false;
+                    for column in 1..=3 {
+                        touches_candidate |=
+                            candidate_entities.contains(row.get_ref(column)?.as_str()?);
+                    }
+                    if !touches_candidate {
+                        return Ok(None);
+                    }
+                    Ok(Some((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
-                    ))
+                    )))
                 })
                 .map_err(backend)?;
             for row in rows {
-                let (source_path, session_id, document_id, message_id) = row.map_err(backend)?;
+                let Some((source_path, session_id, document_id, message_id)) =
+                    row.map_err(backend)?
+                else {
+                    continue;
+                };
                 for entity_id in [session_id, document_id, message_id] {
                     if !candidate_entities.contains(&entity_id) {
                         continue;
@@ -5850,8 +5910,28 @@ impl SqliteStore {
             return Ok(());
         }
 
-        let placements = Self::stored_placements_from(tx)?;
-        let edges = Self::stored_edges_from(tx)?;
+        // Aliases are rebuilt only for these entities, so load only their placements and
+        // the edges of their messages' placements instead of the whole catalog.
+        let message_ids: Vec<&str> = fully_complete_entities
+            .iter()
+            .filter(|id| id.starts_with(IdKind::Message.prefix()))
+            .map(String::as_str)
+            .collect();
+        let session_ids: Vec<&str> = fully_complete_entities
+            .iter()
+            .filter(|id| id.starts_with(IdKind::Session.prefix()))
+            .map(String::as_str)
+            .collect();
+        let mut placements = BTreeMap::new();
+        Self::stored_placements_matching(tx, "message_id", &message_ids, &mut placements)?;
+        Self::stored_placements_matching(tx, "session_id", &session_ids, &mut placements)?;
+        let message_set: BTreeSet<&str> = message_ids.iter().copied().collect();
+        let edge_ids: Vec<&str> = placements
+            .iter()
+            .filter(|(_, placement)| message_set.contains(placement.message_id.as_str()))
+            .map(|(placement_id, _)| placement_id.as_str())
+            .collect();
+        let edges = Self::stored_edges_matching(tx, &edge_ids)?;
         let mut placements_by_message = BTreeMap::<String, Vec<(String, StoredPlacement)>>::new();
         let mut placements_by_session = BTreeMap::<String, Vec<(String, StoredPlacement)>>::new();
         for (placement_id, placement) in placements {
@@ -6637,35 +6717,35 @@ impl SqliteStore {
     /// 注入噪声在 provider parse 层已被过滤（claude/codex user-noise filter，
     /// feat/noise-filter），不进 catalog——此处读到的第一条即"噪声过滤后"
     /// 的首条有效 user 消息。无 placement 或无有效 user 消息 → `None`。
-    fn first_user_text_for_session(
+    fn first_user_text_in(
         conn: &Connection,
-        session_wire: &str,
+        timeline: &[TimelineRow],
         max_chars: usize,
     ) -> PortResult<Option<String>> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT catalog.payload
-                 FROM message_placements
-                 JOIN catalog ON catalog.id = message_placements.message_id
-                 WHERE message_placements.session_id = ?1
-                 ORDER BY asg_instant_sort_key(
-                              CASE WHEN json_valid(catalog.payload)
-                                   THEN json_extract(catalog.payload, '$.timestamp') END
-                          ) IS NULL,
-                          asg_instant_sort_key(
-                              CASE WHEN json_valid(catalog.payload)
-                                   THEN json_extract(catalog.payload, '$.timestamp') END
-                          ),
-                          message_placements.document_id,
-                          message_placements.source_ordinal,
-                          message_placements.placement_id",
+        let mut order: Vec<&TimelineRow> = timeline.iter().collect();
+        order.sort_by(|left, right| {
+            (
+                left.key.is_none(),
+                &left.key,
+                &left.document_id,
+                left.source_ordinal,
+                &left.placement_id,
             )
+                .cmp(&(
+                    right.key.is_none(),
+                    &right.key,
+                    &right.document_id,
+                    right.source_ordinal,
+                    &right.placement_id,
+                ))
+        });
+        let mut stmt = conn
+            .prepare("SELECT payload FROM catalog WHERE id = ?1")
             .map_err(backend)?;
-        let rows = stmt
-            .query_map([session_wire], |row| row.get::<_, Vec<u8>>(0))
-            .map_err(backend)?;
-        for row in rows {
-            let payload = row.map_err(backend)?;
+        for row in order {
+            let payload: Vec<u8> = stmt
+                .query_row([&row.message_id], |found| found.get(0))
+                .map_err(backend)?;
             if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload)
                 && value.get("role").and_then(serde_json::Value::as_str) == Some("user")
                 && let Some(text) = value.get("text").and_then(serde_json::Value::as_str)
@@ -6675,6 +6755,43 @@ impl SqliteStore {
             }
         }
         Ok(None)
+    }
+
+    /// Placements of one Session with their message timestamps, read in a single pass
+    /// over the message payloads (each payload is parsed once, not once per consumer).
+    fn session_timeline(conn: &Connection, session_wire: &str) -> PortResult<Vec<TimelineRow>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT mp.message_id, mp.document_id, mp.source_ordinal, mp.placement_id,
+                        CASE WHEN json_valid(msg.payload)
+                             THEN json_extract(msg.payload, '$.timestamp') END
+                 FROM message_placements mp
+                 JOIN catalog msg ON msg.id = mp.message_id
+                 WHERE mp.session_id = ?1",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([session_wire], |row| {
+                // Non-text timestamps count as absent, like `asg_instant_sort_key`.
+                let timestamp = match row.get::<_, rusqlite::types::Value>(4)? {
+                    rusqlite::types::Value::Text(text) => Some(text),
+                    _ => None,
+                };
+                let key = timestamp
+                    .as_deref()
+                    .and_then(parse_search_instant)
+                    .map(|instant| instant.sort_key().to_vec());
+                Ok(TimelineRow {
+                    message_id: row.get(0)?,
+                    document_id: row.get(1)?,
+                    source_ordinal: row.get(2)?,
+                    placement_id: row.get(3)?,
+                    timestamp,
+                    key,
+                })
+            })
+            .map_err(backend)?;
+        rows.collect::<Result<_, _>>().map_err(backend)
     }
 
     /// 会话标题派生链（借鉴清单 #6；agent-sessions Session.swift `title` 的
@@ -6690,7 +6807,11 @@ impl SqliteStore {
     /// 按格式事实预留的更高优先级来源，provider 未来填充即自动生效。全部
     /// 候选缺失（含会话不存在）→ `None`（不写行）。所有候选统一 trim +
     /// ≤[`SESSION_TITLE_MAX_CHARS`] char 边界截断。
-    fn session_title(conn: &Connection, session_wire: &str) -> PortResult<Option<String>> {
+    fn session_title(
+        conn: &Connection,
+        session_wire: &str,
+        first_user: Option<&str>,
+    ) -> PortResult<Option<String>> {
         let payload: Option<Vec<u8>> = conn
             .query_row(
                 "SELECT payload FROM catalog WHERE id = ?1",
@@ -6713,10 +6834,15 @@ impl SqliteStore {
                 }
             }
         }
-        let first_user =
-            Self::first_user_text_for_session(conn, session_wire, SESSION_TITLE_SOURCE_CHARS)?;
         Ok(first_user
-            .map(|text| title_from_user_text(&text))
+            .map(|text| {
+                title_from_user_text(
+                    &text
+                        .chars()
+                        .take(SESSION_TITLE_SOURCE_CHARS)
+                        .collect::<String>(),
+                )
+            })
             .filter(|title| !title.is_empty()))
     }
 
@@ -6790,7 +6916,18 @@ impl SqliteStore {
     /// Build one Session's bounded search text from authoritative relational
     /// state. A representative placement is required so a metadata match can be
     /// returned as an existing Message `SearchHit` without fabricating an id.
+    #[cfg(test)]
     fn session_search_text(conn: &Connection, session_wire: &str) -> PortResult<Option<String>> {
+        let timeline = Self::session_timeline(conn, session_wire)?;
+        let first_user = Self::first_user_text_in(conn, &timeline, FIRST_USER_TEXT_CHARS)?;
+        Self::session_search_text_with(conn, session_wire, first_user.as_deref())
+    }
+
+    fn session_search_text_with(
+        conn: &Connection,
+        session_wire: &str,
+        first_user: Option<&str>,
+    ) -> PortResult<Option<String>> {
         let session_exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM catalog WHERE id = ?1)",
@@ -6802,8 +6939,8 @@ impl SqliteStore {
             return Ok(None);
         }
 
-        let first_user_text =
-            Self::first_user_text_for_session(conn, session_wire, SESSION_SEARCH_FIELD_CHARS)?;
+        let first_user_text: Option<String> =
+            first_user.map(|text| text.chars().take(SESSION_SEARCH_FIELD_CHARS).collect());
 
         // Claims for one canonical Session must agree exactly. Conflict is
         // privacy-sensitive, so fail closed and index none of their values.
@@ -6845,42 +6982,21 @@ impl SqliteStore {
     fn session_activity_facts(
         conn: &Connection,
         session_wire: &str,
+        timeline: &[TimelineRow],
     ) -> PortResult<Option<SessionActivityRow>> {
-        let mut stmt = conn
-            .prepare(
-                "SELECT mp.message_id,
-                        CASE WHEN json_valid(msg.payload)
-                             THEN json_extract(msg.payload, '$.timestamp') END,
-                        asg_instant_sort_key(
-                            CASE WHEN json_valid(msg.payload)
-                                 THEN json_extract(msg.payload, '$.timestamp') END)
-                 FROM message_placements mp
-                 JOIN catalog msg ON msg.id = mp.message_id
-                 WHERE mp.session_id = ?1",
-            )
-            .map_err(backend)?;
-        let rows = stmt
-            .query_map([session_wire], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<Vec<u8>>>(2)?,
-                ))
-            })
-            .map_err(backend)?;
         let mut messages = BTreeSet::new();
-        let mut first: Option<(Vec<u8>, String)> = None;
-        let mut last: Option<(Vec<u8>, String)> = None;
-        for row in rows {
-            let (message_id, timestamp, key) = row.map_err(backend)?;
-            messages.insert(message_id);
-            let (Some(timestamp), Some(key)) = (timestamp, key) else {
+        let mut first: Option<(&[u8], &str)> = None;
+        let mut last: Option<(&[u8], &str)> = None;
+        for row in timeline {
+            messages.insert(row.message_id.as_str());
+            let (Some(timestamp), Some(key)) = (row.timestamp.as_deref(), row.key.as_deref())
+            else {
                 continue;
             };
-            if first.as_ref().is_none_or(|(current, _)| key < *current) {
-                first = Some((key.clone(), timestamp.clone()));
+            if first.is_none_or(|(current, _)| key < current) {
+                first = Some((key, timestamp));
             }
-            if last.as_ref().is_none_or(|(current, _)| key > *current) {
+            if last.is_none_or(|(current, _)| key > current) {
                 last = Some((key, timestamp));
             }
         }
@@ -6904,9 +7020,9 @@ impl SqliteStore {
             .flatten();
         Ok(Some(SessionActivityRow {
             provider_id,
-            first_ts: first.map(|(_, timestamp)| timestamp),
-            last_key: last.as_ref().map(|(key, _)| key.clone()),
-            last_ts: last.map(|(_, timestamp)| timestamp),
+            first_ts: first.map(|(_, timestamp)| timestamp.to_string()),
+            last_key: last.map(|(key, _)| key.to_vec()),
+            last_ts: last.map(|(_, timestamp)| timestamp.to_string()),
             message_count: messages.len() as i64,
         }))
     }
@@ -6917,6 +7033,8 @@ impl SqliteStore {
         resolver: &dyn RepoSlugResolver,
         repo_identity: RepoIdentityRebuild,
     ) -> PortResult<()> {
+        let timeline = Self::session_timeline(tx, session_wire)?;
+        let first_user = Self::first_user_text_in(tx, &timeline, FIRST_USER_TEXT_CHARS)?;
         tx.execute(
             "DELETE FROM session_fts
              WHERE rowid = (
@@ -6930,7 +7048,8 @@ impl SqliteStore {
             [session_wire],
         )
         .map_err(backend)?;
-        if let Some(text) = Self::session_search_text(tx, session_wire)? {
+        if let Some(text) = Self::session_search_text_with(tx, session_wire, first_user.as_deref())?
+        {
             tx.execute(
                 "INSERT INTO session_fts(session_wire, text) VALUES(?1, ?2)",
                 rusqlite::params![session_wire, fts_tokens_cjk(&text)],
@@ -6950,7 +7069,7 @@ impl SqliteStore {
             [session_wire],
         )
         .map_err(backend)?;
-        if let Some(title) = Self::session_title(tx, session_wire)? {
+        if let Some(title) = Self::session_title(tx, session_wire, first_user.as_deref())? {
             tx.execute(
                 "INSERT INTO session_titles(session_wire, title) VALUES(?1, ?2)",
                 rusqlite::params![session_wire, title],
@@ -6964,7 +7083,7 @@ impl SqliteStore {
             [session_wire],
         )
         .map_err(backend)?;
-        if let Some(activity) = Self::session_activity_facts(tx, session_wire)? {
+        if let Some(activity) = Self::session_activity_facts(tx, session_wire, &timeline)? {
             tx.execute(
                 "INSERT INTO session_activity(
                      session_wire, provider_id, first_ts, last_ts, last_key, message_count
@@ -7589,6 +7708,8 @@ impl SqliteStore {
             .map(|(id, payload, _)| (id.as_str(), payload.as_slice()))
             .collect();
         Self::regenerate_compatibility_aliases_in_tx(&tx, &batch_sources, &in_memory_payloads)?;
+        trace::add(&mut trace_stages, "compat_aliases", trace_sessions);
+        let trace_sessions = trace::begin();
         let resolver: &dyn RepoSlugResolver = &**self.repo_slug_resolver.borrow();
         for session_wire in affected_sessions {
             Self::rebuild_session_search_row_in_tx(
@@ -7856,22 +7977,62 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// 在给定事务内批量维护一批实体的 fts 行与 fts_ids 身份边车。
+    /// Stored sidecar identity and indexed fts row (`id`, `text`) of each wire id; the row is
+    /// `None` when the sidecar has no rowid or the rowid matches no fts row.
+    fn stored_fts_identity(
+        tx: &rusqlite::Transaction<'_>,
+        wire_ids: &[&str],
+    ) -> PortResult<BTreeMap<String, StoredFtsIdentity>> {
+        let placeholders = in_placeholders(wire_ids.len());
+        let mut stmt = tx
+            .prepare(&format!(
+                "SELECT wire_id, id_json, fts_rowid FROM fts_ids WHERE wire_id IN ({placeholders})"
+            ))
+            .map_err(backend)?;
+        let sidecar: Vec<(String, String, Option<i64>)> = stmt
+            .query_map(
+                rusqlite::params_from_iter(wire_ids.iter().copied()),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(backend)?
+            .collect::<Result<_, _>>()
+            .map_err(backend)?;
+        let mut row_stmt = tx
+            .prepare("SELECT id, text FROM fts WHERE rowid = ?1")
+            .map_err(backend)?;
+        let mut stored = BTreeMap::new();
+        for (wire_id, id_json, fts_rowid) in sidecar {
+            let row = match fts_rowid {
+                Some(rowid) => row_stmt
+                    .query_row([rowid], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .optional()
+                    .map_err(backend)?,
+                None => None,
+            };
+            stored.insert(wire_id, (id_json, row));
+        }
+        Ok(stored)
+    }
+
+    /// Maintain the fts rows and `fts_ids` identity sidecar of a batch of entities in one
+    /// transaction.
     ///
-    /// 与 [`Self::upsert_fts_row_in_tx`]（单条路径）同语义，但以多行
-    /// `INSERT ... VALUES (...),(...),...` 批量执行（借鉴 hstry
-    /// `bulk_insert_messages_in_tx`，MIT，hstry/crates/hstry-core/src/db.rs:2990）：
-    /// 先按边车记录的 rowid 批量删除旧 fts 行（避免内容列整表扫描），再按
-    /// kind 门控——只有 Message 实体进入 fts 全文表，session/document 是
-    /// 容器实体，索引其正文会让搜索命中重复计数；非 Message 只保留身份边车
-    /// （fts_rowid 为 NULL，按 NULL 定位删除即无操作）。
+    /// Same semantics as [`Self::upsert_fts_row_in_tx`] (single-row path), but executed as
+    /// multi-row `INSERT ... VALUES (...),(...),...` (pattern from hstry
+    /// `bulk_insert_messages_in_tx`, MIT, hstry/crates/hstry-core/src/db.rs:2990). Entities
+    /// whose stored identity and indexed text already equal the incoming ones are left
+    /// untouched: deleting and re-adding an fts5 row costs several times a first insert.
+    /// Other old rows are deleted by the rowid recorded in the sidecar (a content-column
+    /// match would scan the table), then re-added. Only Message entities enter the fts
+    /// table: sessions and documents are containers, and indexing their body would make
+    /// search hits count twice. They keep only the identity sidecar row (`fts_rowid` NULL).
     ///
-    /// fts5 的 rowid 由本函数显式分配（`INSERT INTO fts(rowid, ...)`）：
-    /// 多行 INSERT 无法逐行取 `last_insert_rowid()`（只返回最后一行），而
-    /// `RETURNING rowid` 在 fts5 上不可用（实测返回 -1）。分配从当前
-    /// `MAX(rowid)+1` 起顺序递增；本批次每个 wire_id 至多出现一次且旧行
-    /// 已先删除，故不会与存量行或同批其他行冲突。索引侧正文与查询侧配对
-    /// 同一 CJK n-gram transform（ADR-0007，单字 + bigram）。
+    /// fts5 rowids are allocated here (`INSERT INTO fts(rowid, ...)`): a multi-row INSERT
+    /// cannot read `last_insert_rowid()` per row and `RETURNING rowid` is unavailable on
+    /// fts5 (measured: -1). Allocation starts at `MAX(rowid)+1`; a wire id occurs at most
+    /// once per batch and replaced rows are deleted first, so ids never collide. The
+    /// indexed text uses the same CJK n-gram transform as the query side (ADR-0007,
+    /// single characters plus bigrams).
     fn batch_upsert_fts_in_tx(
         tx: &rusqlite::Transaction<'_>,
         upserts: &[(StableId, Vec<u8>, String)],
@@ -7899,11 +8060,38 @@ impl SqliteStore {
                 }
             }
         };
-        for chunk in upserts.chunks(BULK_INSERT_ROWS_PER_CHUNK) {
+        for full_chunk in upserts.chunks(BULK_INSERT_ROWS_PER_CHUNK) {
             let trace_chunk = trace::begin();
-            // StableId 无字符串反解构造器，故存其 serde JSON 以便查询时无损重建
-            // （wire 串不含 stability，无法从 as_str() 还原完整身份）。
-            let ids: Vec<&str> = chunk.iter().map(|(id, _, _)| id.as_str()).collect();
+            // StableId has no parser from its wire string and the wire string omits
+            // stability, so the sidecar stores the serde JSON to rebuild ids losslessly.
+            let mut stale: Vec<StaleFtsEntry<'_>> = Vec::new();
+            {
+                let ids: Vec<&str> = full_chunk.iter().map(|(id, _, _)| id.as_str()).collect();
+                let stored = Self::stored_fts_identity(tx, &ids)?;
+                for entry in full_chunk {
+                    let (id, _payload, text) = entry;
+                    let id_json = serde_json::to_string(id).map_err(backend)?;
+                    let tokens = (id.kind() == IdKind::Message).then(|| fts_tokens_cjk(text));
+                    let current = stored.get(id.as_str()).is_some_and(|(stored_json, row)| {
+                        *stored_json == id_json
+                            && match (&tokens, row) {
+                                (Some(tokens), Some((stored_id, stored_text))) => {
+                                    *stored_id == id_json && stored_text == tokens
+                                }
+                                (None, None) => true,
+                                _ => false,
+                            }
+                    });
+                    if !current {
+                        stale.push((entry, id_json, tokens));
+                    }
+                }
+            }
+            if stale.is_empty() {
+                trace_fts_time += trace::elapsed(trace_chunk);
+                continue;
+            }
+            let ids: Vec<&str> = stale.iter().map(|(entry, _, _)| entry.0.as_str()).collect();
             let placeholders = in_placeholders(ids.len());
             tx.execute(
                 &format!(
@@ -7921,16 +8109,14 @@ impl SqliteStore {
             )
             .map_err(backend)?;
 
-            // 显式 rowid 的顺序与消息实体顺序一一对应；非 Message 边车行 rowid 为 NULL。
-            // 先收集自有行（id_json/wire 是逐实体新建的 String，不能跨语句借用），
-            // 再在 execute 语句内取引用构造参数。
+            // Rows are collected as owned values first so the statement parameters can
+            // borrow them; non-Message sidecar rows get a NULL rowid.
             let mut fts_rows: Vec<(i64, String, String)> = Vec::new();
             let mut fts_ids_rows: Vec<(String, String, Option<i64>)> = Vec::new();
-            for (id, _payload, text) in chunk {
-                let id_json = serde_json::to_string(id).map_err(backend)?;
-                if id.kind() == IdKind::Message {
+            for ((id, _payload, _text), id_json, tokens) in stale {
+                if let Some(tokens) = tokens {
                     let fts_rowid = allocate_rowid()?;
-                    fts_rows.push((fts_rowid, id_json.clone(), fts_tokens_cjk(text)));
+                    fts_rows.push((fts_rowid, id_json.clone(), tokens));
                     fts_ids_rows.push((id.as_str().to_string(), id_json, Some(fts_rowid)));
                 } else {
                     fts_ids_rows.push((id.as_str().to_string(), id_json, None));
@@ -13446,6 +13632,68 @@ mod tests {
         assert_eq!(store.query("two", 10).unwrap().len(), 1);
     }
 
+    fn fts_rowids(store: &SqliteStore) -> BTreeMap<String, Option<i64>> {
+        let conn = store.conn.borrow();
+        let mut stmt = conn
+            .prepare("SELECT wire_id, fts_rowid FROM fts_ids")
+            .unwrap();
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn commit_keeps_fts_rows_whose_text_is_unchanged() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let kept = sid(IdKind::Message, b"kept");
+        let edited = sid(IdKind::Message, b"edited");
+        store
+            .commit_batch(&[(kept.clone(), b"role\tv1".to_vec(), "alpha text".into())])
+            .unwrap();
+        store
+            .commit_batch(&[(edited.clone(), b"role\tv1".to_vec(), "beta text".into())])
+            .unwrap();
+        let before = fts_rowids(&store);
+
+        // A rewrite of `kept` would give it a new rowid above `edited`'s.
+        store
+            .commit_batch(&[(kept.clone(), b"role\tv2".to_vec(), "alpha text".into())])
+            .unwrap();
+        assert_eq!(before, fts_rowids(&store));
+        assert_eq!(store.get(&kept).unwrap().unwrap(), b"role\tv2");
+
+        store
+            .commit_batch(&[(edited.clone(), b"role\tv2".to_vec(), "gamma text".into())])
+            .unwrap();
+        assert_eq!(store.query("alpha", 10).unwrap().len(), 1);
+        assert!(store.query("beta", 10).unwrap().is_empty());
+        assert_eq!(store.query("gamma", 10).unwrap().len(), 1);
+        let fts_rows: i64 = store
+            .conn
+            .borrow()
+            .query_row("SELECT count(*) FROM fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(fts_rows, 2);
+    }
+
+    #[test]
+    fn commit_reindexes_an_entity_whose_fts_row_is_missing() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = sid(IdKind::Message, b"m");
+        store
+            .commit_batch(&[(id.clone(), b"role\tv1".to_vec(), "alpha text".into())])
+            .unwrap();
+        store.conn.borrow().execute("DELETE FROM fts", []).unwrap();
+        assert!(store.query("alpha", 10).unwrap().is_empty());
+
+        store
+            .commit_batch(&[(id.clone(), b"role\tv2".to_vec(), "alpha text".into())])
+            .unwrap();
+
+        assert_eq!(store.query("alpha", 10).unwrap().len(), 1);
+    }
+
     #[test]
     fn batched_commit_rows_match_sequential_commit_rows() {
         // 批量 INSERT（多行 VALUES，100 行/块，见 BULK_INSERT_ROWS_PER_CHUNK）
@@ -18196,6 +18444,64 @@ mod tests {
             title_from_user_text(&long).chars().count(),
             SESSION_TITLE_MAX_CHARS
         );
+    }
+
+    #[test]
+    fn session_title_follows_message_timestamps_not_ordinals() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let session = sid(IdKind::Session, b"title-order");
+        let document = sid(IdKind::Document, b"title-order-doc");
+        let messages: Vec<StableId> = (0..3)
+            .map(|index| sid(IdKind::Message, format!("title-order-{index}").as_bytes()))
+            .collect();
+        let message_entry = |message: &StableId, text: &str, timestamp: Option<&str>| {
+            let payload = serde_json::json!({
+                "role": "user",
+                "text": text,
+                "timestamp": timestamp,
+                "session": session.as_str(),
+            });
+            (
+                message.clone(),
+                payload.to_string().into_bytes(),
+                text.to_string(),
+            )
+        };
+        let batch = source_batch(
+            "title-order.jsonl",
+            vec![
+                message_entry(&messages[0], "later", Some("2026-08-14T03:00:00Z")),
+                message_entry(&messages[1], "earlier", Some("2026-08-14T01:00:00Z")),
+                message_entry(&messages[2], "undated", None),
+                (
+                    session.clone(),
+                    session_payload(
+                        document.as_str(),
+                        &[
+                            messages[0].as_str(),
+                            messages[1].as_str(),
+                            messages[2].as_str(),
+                        ],
+                    ),
+                    String::new(),
+                ),
+                typed_document_entry(&document),
+            ],
+            vec![
+                placement(&session, &document, &messages[0], 0, false, Some((0, 4))),
+                placement(&session, &document, &messages[1], 1, false, Some((5, 9))),
+                placement(&session, &document, &messages[2], 2, false, Some((10, 14))),
+            ],
+            Vec::new(),
+            true,
+        );
+        store
+            .commit_source_batches_if_changed(std::slice::from_ref(&batch))
+            .unwrap();
+        let titles = store
+            .session_titles(std::slice::from_ref(&session))
+            .unwrap();
+        assert_eq!(titles, vec![Some("earlier".to_string())]);
     }
 
     #[test]
