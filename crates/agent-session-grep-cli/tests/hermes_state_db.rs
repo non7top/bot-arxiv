@@ -310,9 +310,16 @@ fn partial_state_db_rescans_warn_and_preserve_shared_history() {
                 "omitted history stays searchable"
             );
             let context = run(&db, &["context", &session]);
-            assert_eq!(
-                parse_first_line(&context)["error"]["code"],
-                "schema_incompatible"
+            assert!(context.status.success(), "{}", stdout(&context));
+            assert!(
+                parse_first_line(&context)["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|warning| warning
+                        .as_str()
+                        .is_some_and(|text| text.contains("skipped lines"))),
+                "a partial rescan is reported in the context warnings"
             );
 
             let conn = Connection::open(&source).unwrap();

@@ -425,6 +425,84 @@ fn antigravity_summary_title_names_the_session() {
 }
 
 #[test]
+fn context_of_a_session_with_a_broken_line_succeeds_with_a_warning() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("broken-line.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let id = "11111111-2222-4333-8444-555555555555";
+    let logs = sb
+        .home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs).expect("create antigravity logs dir");
+    let transcript = logs.join("transcript.jsonl");
+    let body = [
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-08-14T01:00:00Z","content":"first question"}"#,
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-08-14T01:00:01Z","content":"first answer"#,
+        r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-08-14T01:00:02Z","content":"second answer"}"#,
+    ];
+    std::fs::write(&transcript, format!("{}\n", body.join("\n"))).expect("write transcript");
+
+    let synced = sb.run(&[
+        "--db",
+        &db_s,
+        "--robot",
+        "sync",
+        &transcript.to_string_lossy(),
+    ]);
+    assert!(
+        synced.status.success(),
+        "stdout={} stderr={}",
+        stdout(&synced),
+        stderr(&synced)
+    );
+    let sync_frame = serde_json::from_str::<serde_json::Value>(
+        stdout(&synced).lines().next().expect("sync output"),
+    )
+    .expect("sync json");
+    assert_eq!(sync_frame["data"]["skipped"], 1, "{sync_frame}");
+
+    let session: String = rusqlite::Connection::open(&db)
+        .expect("open catalog")
+        .query_row(
+            "SELECT session_id FROM message_placements ORDER BY session_id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("a session placement");
+    let context = sb.run(&[
+        "--db", &db_s, "--robot", "context", "--policy", "full", &session,
+    ]);
+    assert!(
+        context.status.success(),
+        "stdout={} stderr={}",
+        stdout(&context),
+        stderr(&context)
+    );
+    let frame = serde_json::from_str::<serde_json::Value>(
+        stdout(&context).lines().next().expect("context output"),
+    )
+    .expect("context json");
+    assert_eq!(
+        frame["data"]["messages"].as_array().map(Vec::len),
+        Some(2),
+        "{frame}"
+    );
+    let warnings = frame["warnings"].as_array().expect("warnings array");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|w| w.contains("skipped lines"))),
+        "{frame}"
+    );
+}
+
+#[test]
 fn claude_queued_prompt_is_searchable_once_and_custom_title_names_the_session() {
     let sb = Sandbox::new();
     let db = sb.dir.path().join("claude-queue.db");
