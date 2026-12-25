@@ -4,6 +4,32 @@ All notable changes to agent-session-grep are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0](https://github.com/non7top/bot-arxiv/compare/v0.3.0...v0.4.0) (2026-12-25)
+
+
+### Features
+
+* **web:** show what a conversation's source files left out ([d2bf5a4](https://github.com/non7top/bot-arxiv/commit/d2bf5a48a230b5a06b5b86e178f655c87b377012))
+* **web:** show what a conversation's source files left out (skipped records, cut fields, duplicate sources) ([045e6ae](https://github.com/non7top/bot-arxiv/commit/045e6ae573957c2b65f80db31b6ab5ee9a5c432f))
+
+
+### Bug Fixes
+
+* **json:** stream cline and hermes JSON documents and keep the complete elements of a damaged one ([407820b](https://github.com/non7top/bot-arxiv/commit/407820b0e9d76fd9df9cd6cc4576c5e83182d74a))
+* **json:** stream cline and hermes JSON documents and keep the complete elements of a damaged one ([ca9c424](https://github.com/non7top/bot-arxiv/commit/ca9c42490aee88054df2958dc92540ce3920393b))
+* **sqlite:** index databases above 128 MiB and keep their temp copies off RAM-backed temp space ([a0976b6](https://github.com/non7top/bot-arxiv/commit/a0976b6c2e352288cec09e8375b4560fc0dbdfbb))
+* **sqlite:** index databases above 128 MiB and keep their temp copies off RAM-backed temp space ([fd8b16d](https://github.com/non7top/bot-arxiv/commit/fd8b16df20539e9c4f67fd2c06283d301dc40288))
+* **sqlite:** skip a bad opencode or hermes row instead of refusing the database ([598f22d](https://github.com/non7top/bot-arxiv/commit/598f22db4f6737e6e8732c3b25f8f268e8254cea))
+* **sqlite:** skip a bad opencode or hermes row instead of refusing the database ([66ab70d](https://github.com/non7top/bot-arxiv/commit/66ab70d1989b12dfaece38a0ebfdd29351a63779))
+
+
+### Performance Improvements
+
+* **sqlite:** skip unchanged fts rows and scope the session and alias rebuilds to the batch ([40c7a67](https://github.com/non7top/bot-arxiv/commit/40c7a67746c29feb1a580a1635422bbe5bf1143e))
+* **sqlite:** skip unchanged fts rows and scope the session and alias rebuilds to the batch ([45182c3](https://github.com/non7top/bot-arxiv/commit/45182c35e967002049402d5e094657bc7a88e523))
+* **sqlite:** stop storing a second copy of the message text in the FTS table ([6c03c16](https://github.com/non7top/bot-arxiv/commit/6c03c168248807ce239b11dbe13b20a17ec09e9b))
+* **sqlite:** stop storing a second copy of the message text in the FTS table ([e58cf44](https://github.com/non7top/bot-arxiv/commit/e58cf44c33bb8b6262c98e5ff123b97dc07d8196))
+
 ## [0.3.0](https://github.com/non7top/bot-arxiv/compare/v0.2.0...v0.3.0) (2026-12-25)
 
 
