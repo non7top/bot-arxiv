@@ -20,8 +20,7 @@ work, or an unexpected result is a defect and flows back into the task tree.
 ### 0.1 Platform requirements
 
 Each rehearsal run uses a clean VM or container image — **never** a
-GitHub-hosted runner. The `core-beta-evidence.yml` CI job marks hosted runners
-as `ci_configured_only` (preinstalled toolchains disqualify them from
+GitHub-hosted runner (preinstalled toolchains disqualify them from
 release-certified status).
 
 | Platform | Image requirement | Notes |

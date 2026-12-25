@@ -7,8 +7,6 @@ is no released, signed, or published artifact — see
 
 ## Verified locally (Windows, 2026-10-06)
 
-Evidence labels follow the vocabulary in `core-beta-evidence-matrix.md`.
-
 | Item | Result |
 |---|---|
 | Commit built | `1d65a27` (`fix/session-relocation-identity`), built in a detached worktree so concurrent edits could not change the artifact mid-run |
@@ -241,8 +239,7 @@ Stated plainly, because it is easy to assume otherwise:
 
 - **Not signed, not notarized.** The binary carries no Authenticode signature
   and no Apple notarization ticket. Both are blocked on credentials this
-  project does not have (`CB-SIGNING-001`, `CB-NOTARIZATION-001` in
-  `core-beta-evidence-matrix.md`).
+  project does not have.
 - **Not published.** No release tag, no GitHub Release, no crates.io
   package, no Homebrew, winget, or scoop manifest, no container image (checked
   through the GitHub API on 2026-10-06: zero tags, zero releases). Building
