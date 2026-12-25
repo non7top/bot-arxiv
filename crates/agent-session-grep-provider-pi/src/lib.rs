@@ -425,6 +425,7 @@ impl ProviderAdapter for PiAdapter {
             ));
         }
 
+        lines.report_oversized(&mut report);
         Ok(report)
     }
 }

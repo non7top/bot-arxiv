@@ -389,6 +389,7 @@ impl ProviderAdapter for QoderAdapter {
             ));
         }
 
+        lines.report_oversized(&mut report);
         Ok(report)
     }
 }

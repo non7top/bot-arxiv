@@ -342,6 +342,7 @@ impl ProviderAdapter for CodeBuddyAdapter {
             ));
         }
 
+        lines.report_oversized(&mut report);
         Ok(report)
     }
 }

@@ -467,3 +467,52 @@ fn antigravity_transcript_and_transcript_full_index_each_step_once() {
     assert!(out.status.success(), "stderr={}", stderr(&out));
     assert!(stdout(&out).contains("msg_v1_"), "{}", stdout(&out));
 }
+
+#[test]
+fn sync_skips_an_oversized_record_and_indexes_the_records_around_it() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("oversized.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let project = sb.home.join(".claude").join("projects").join("demo");
+    std::fs::create_dir_all(&project).expect("create claude project root");
+    let record = |uuid: &str, text: &str| {
+        format!(
+            r#"{{"type":"user","uuid":"{uuid}","parentUuid":null,"sessionId":"22222222-2222-4222-8222-222222222222","timestamp":"2026-08-14T01:00:00.000Z","cwd":"C:/dev/first-run","message":{{"role":"user","content":"{text}"}}}}"#
+        )
+    };
+    // One record just over the 8 MiB line limit, between two normal ones.
+    let huge = "a".repeat(8 * 1024 * 1024 + 1024);
+    let body = format!(
+        "{}\n{}\n{}\n",
+        record("11111111-1111-4111-8111-111111111111", "beforeneedle"),
+        record("33333333-3333-4333-8333-333333333333", &huge),
+        record("44444444-4444-4444-8444-444444444444", "afterneedle"),
+    );
+    let fixture = project.join("s1.jsonl");
+    std::fs::write(&fixture, body).expect("write claude fixture");
+    let fixture_s = fixture.to_string_lossy().into_owned();
+
+    let synced = sb.run(&["--db", &db_s, "--robot", "sync", &fixture_s]);
+    assert!(
+        synced.status.success(),
+        "stdout={} stderr={}",
+        stdout(&synced),
+        stderr(&synced)
+    );
+    let frame = first_frame(&synced);
+    assert_eq!(frame["data"]["emitted"], 2, "{frame}");
+    assert_eq!(frame["data"]["skipped"], 1, "{frame}");
+    let warnings = frame["warnings"].to_string();
+    assert!(warnings.contains("line 2: record of"), "{frame}");
+
+    for needle in ["beforeneedle", "afterneedle"] {
+        let out = sb.run(&["--db", &db_s, "search", needle]);
+        assert!(out.status.success(), "stderr={}", stderr(&out));
+        assert!(
+            stdout(&out).contains("msg_v1_"),
+            "{needle}: {}",
+            stdout(&out)
+        );
+    }
+}

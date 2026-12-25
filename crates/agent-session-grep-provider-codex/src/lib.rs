@@ -1112,6 +1112,7 @@ impl ProviderAdapter for CodexAdapter {
             ));
         }
 
+        lines.report_oversized(&mut report);
         Ok(report)
     }
 }

@@ -324,6 +324,7 @@ impl ProviderAdapter for OpenClawAdapter {
             ));
         }
 
+        lines.report_oversized(&mut report);
         Ok(report)
     }
 }

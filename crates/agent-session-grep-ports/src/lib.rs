@@ -1442,39 +1442,71 @@ pub fn read_bounded_source(
     Ok(bytes)
 }
 
+/// Outcome of reading one bounded line.
+enum LineRead {
+    Eof,
+    /// A line of this many bytes (including the newline) is in the buffer.
+    Line(usize),
+    /// The line was longer than the limit; it was consumed through its newline
+    /// without being buffered. The value is its total size in bytes.
+    Oversized(u64),
+}
+
 /// Read one line (through `\n`) into `line`, bounded by `max_record_size`.
 ///
-/// Returns the number of bytes read; 0 means EOF. The line buffer is cleared
-/// and reused on every call, so streaming adapters never allocate per record.
+/// The line buffer is cleared and reused on every call, so streaming adapters
+/// never allocate per record. A line over the limit is skipped up to its
+/// newline without buffering it and reported as [`LineRead::Oversized`].
 fn read_one_bounded_line(
     reader: &mut dyn BufRead,
     line: &mut Vec<u8>,
     max_record_size: u64,
-) -> Result<usize, ProviderError> {
+) -> Result<LineRead, ProviderError> {
     line.clear();
+    let mut skipped: Option<u64> = None;
     loop {
         let available = reader
             .fill_buf()
             .map_err(|error| ProviderError::Io(error.to_string()))?;
         if available.is_empty() {
-            return Ok(line.len());
+            return Ok(match skipped {
+                Some(total) => LineRead::Oversized(total),
+                None if line.is_empty() => LineRead::Eof,
+                None => LineRead::Line(line.len()),
+            });
         }
         let newline = available.iter().position(|byte| *byte == b'\n');
         let take = newline.map_or(available.len(), |index| index + 1);
-        let actual = line.len() as u64 + take as u64;
-        if actual > max_record_size {
-            return Err(ProviderError::RecordTooLarge {
-                actual,
-                max: max_record_size,
-            });
+        if skipped.is_none() && line.len() as u64 + take as u64 > max_record_size {
+            skipped = Some(line.len() as u64);
+            line.clear();
+            line.shrink_to_fit();
         }
-        line.extend_from_slice(&available[..take]);
+        match skipped.as_mut() {
+            Some(total) => *total += take as u64,
+            None => line.extend_from_slice(&available[..take]),
+        }
         reader.consume(take);
         if newline.is_some() {
-            return Ok(line.len());
+            return Ok(match skipped {
+                Some(total) => LineRead::Oversized(total),
+                None => LineRead::Line(line.len()),
+            });
         }
     }
 }
+
+/// One record that was longer than the record limit and was skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OversizedRecord {
+    /// 1-based line number in the source.
+    pub line: usize,
+    /// Size of the record in bytes, including its newline.
+    pub size: u64,
+}
+
+/// How many skipped records get their own diagnostic; the rest are summarised.
+const OVERSIZED_DETAIL_LIMIT: usize = 20;
 
 /// One bounded text record with original snapshot byte coordinates.
 ///
@@ -1502,6 +1534,8 @@ pub struct BoundedLineReader<'a> {
     offset: u64,
     number: usize,
     max_record_size: u64,
+    oversized: Vec<OversizedRecord>,
+    oversized_total: usize,
 }
 
 impl<'a> BoundedLineReader<'a> {
@@ -1512,20 +1546,56 @@ impl<'a> BoundedLineReader<'a> {
             offset: 0,
             number: 1,
             max_record_size,
+            oversized: Vec::new(),
+            oversized_total: 0,
         })
+    }
+
+    /// Add the records skipped for being over the size limit to `report`: each
+    /// counts as skipped and gets a diagnostic (line number and size, no path).
+    /// Adapters call this once after their read loop.
+    pub fn report_oversized(&self, report: &mut ParseReport) {
+        report.skipped += self.oversized_total;
+        for record in &self.oversized {
+            report.diagnostics.push(format!(
+                "line {}: record of {} bytes exceeds the {} byte limit, skipped",
+                record.line, record.size, self.max_record_size
+            ));
+        }
+        if self.oversized_total > self.oversized.len() {
+            report.diagnostics.push(format!(
+                "{} more record(s) over the {} byte limit were skipped",
+                self.oversized_total - self.oversized.len(),
+                self.max_record_size
+            ));
+        }
     }
 
     /// Read the next stripped record; `Ok(None)` at EOF.
     ///
-    /// The returned record borrows the reader's internal buffer and is only
-    /// valid until the next call — iterate with `while let` and process each
-    /// record before advancing.
+    /// A record over the size limit is skipped without being buffered; it is
+    /// remembered for [`Self::report_oversized`]. The returned record borrows
+    /// the reader's internal buffer and is only valid until the next call —
+    /// iterate with `while let` and process each record before advancing.
     pub fn next_record(&mut self) -> Result<Option<BoundedSourceLine<'_>>, ProviderError> {
-        let read =
-            read_one_bounded_line(self.reader.as_mut(), &mut self.raw, self.max_record_size)?;
-        if read == 0 {
-            return Ok(None);
-        }
+        let read = loop {
+            match read_one_bounded_line(self.reader.as_mut(), &mut self.raw, self.max_record_size)?
+            {
+                LineRead::Eof => return Ok(None),
+                LineRead::Line(read) => break read,
+                LineRead::Oversized(size) => {
+                    self.oversized_total += 1;
+                    if self.oversized.len() < OVERSIZED_DETAIL_LIMIT {
+                        self.oversized.push(OversizedRecord {
+                            line: self.number,
+                            size,
+                        });
+                    }
+                    self.offset = self.offset.saturating_add(size);
+                    self.number += 1;
+                }
+            }
+        };
         let start = self.offset;
         self.offset = self.offset.saturating_add(read as u64);
         let payload = self.raw.strip_suffix(b"\n").unwrap_or(&self.raw);
@@ -1589,9 +1659,11 @@ pub fn read_probe_sample(
     let mut sample = Vec::new();
     let mut non_blank = 0_usize;
     loop {
-        let read = read_one_bounded_line(reader.as_mut(), &mut raw, max_record_size)?;
-        if read == 0 {
-            break;
+        match read_one_bounded_line(reader.as_mut(), &mut raw, max_record_size)? {
+            LineRead::Eof => break,
+            // An oversized record is skipped by the parse; the probe judges the rest.
+            LineRead::Oversized(_) => continue,
+            LineRead::Line(_) => {}
         }
         if sample.len().saturating_add(raw.len()) > max_record_size as usize {
             break;
@@ -2330,13 +2402,102 @@ mod tests {
     }
 
     #[test]
-    fn bounded_line_iteration_rejects_oversized_record() {
-        let source = SliceSource::new(b"{\"small\":true}\n{\"this line is too long\":1}");
-        let err = collect_lines(&source, 16).unwrap_err();
-        assert!(
-            matches!(err, ProviderError::RecordTooLarge { .. }),
-            "got {err:?}"
+    fn bounded_line_iteration_skips_oversized_record_and_keeps_numbers_and_offsets() {
+        // Line 2 is over the 16 byte limit: it is skipped, but line numbers and byte
+        // offsets of the records around it stay exact.
+        let bytes = b"{\"a\":1}\n{\"this line is too long\":1}\n{\"b\":2}\n";
+        let source = SliceSource::new(bytes);
+        let lines = collect_lines(&source, 16).unwrap();
+        assert_eq!(
+            lines,
+            vec![
+                (1, 0, 7, "{\"a\":1}".to_string()),
+                (3, 36, 43, "{\"b\":2}".to_string()),
+            ]
         );
+    }
+
+    #[test]
+    fn oversized_records_are_reported_as_skipped_with_line_and_size() {
+        let bytes = b"ok\nTOO-LONG-RECORD-1\nok\nTOO-LONG-RECORD-22";
+        let source = SliceSource::new(bytes);
+        let mut reader = BoundedLineReader::new(&source, 8).unwrap();
+        let mut seen = 0;
+        while reader.next_record().unwrap().is_some() {
+            seen += 1;
+        }
+        assert_eq!(seen, 2);
+        let mut report = ParseReport::default();
+        reader.report_oversized(&mut report);
+        assert_eq!(report.skipped, 2);
+        assert_eq!(
+            report.diagnostics,
+            vec![
+                "line 2: record of 18 bytes exceeds the 8 byte limit, skipped".to_string(),
+                "line 4: record of 18 bytes exceeds the 8 byte limit, skipped".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn oversized_diagnostics_are_capped_but_every_record_counts() {
+        let mut bytes = Vec::new();
+        for _ in 0..(OVERSIZED_DETAIL_LIMIT + 5) {
+            bytes.extend_from_slice(b"0123456789\n");
+        }
+        let source = SliceSource::new(&bytes);
+        let mut reader = BoundedLineReader::new(&source, 4).unwrap();
+        while reader.next_record().unwrap().is_some() {}
+        let mut report = ParseReport::default();
+        reader.report_oversized(&mut report);
+        assert_eq!(report.skipped, OVERSIZED_DETAIL_LIMIT + 5);
+        assert_eq!(report.diagnostics.len(), OVERSIZED_DETAIL_LIMIT + 1);
+        assert!(
+            report
+                .diagnostics
+                .last()
+                .unwrap()
+                .starts_with("5 more record(s)"),
+            "{:?}",
+            report.diagnostics.last()
+        );
+    }
+
+    #[test]
+    fn oversized_line_spanning_many_buffer_fills_is_skipped_without_buffering() {
+        // A 4 byte reader buffer forces the skip across many fill_buf calls.
+        let data = format!("ok\n{}\nok\n", "x".repeat(10_000));
+        let mut reader =
+            std::io::BufReader::with_capacity(4, std::io::Cursor::new(data.as_bytes()));
+        let mut line = Vec::new();
+        assert!(matches!(
+            read_one_bounded_line(&mut reader, &mut line, 64).unwrap(),
+            LineRead::Line(3)
+        ));
+        assert!(matches!(
+            read_one_bounded_line(&mut reader, &mut line, 64).unwrap(),
+            LineRead::Oversized(10_001)
+        ));
+        assert!(
+            line.capacity() <= 64,
+            "oversized record must not be buffered"
+        );
+        assert!(matches!(
+            read_one_bounded_line(&mut reader, &mut line, 64).unwrap(),
+            LineRead::Line(3)
+        ));
+        assert!(matches!(
+            read_one_bounded_line(&mut reader, &mut line, 64).unwrap(),
+            LineRead::Eof
+        ));
+    }
+
+    #[test]
+    fn probe_sample_skips_an_oversized_record() {
+        let source =
+            SliceSource::new(b"{\"a\":1}\nTHIS-LINE-IS-TOO-LONG-FOR-THE-LIMIT\n{\"b\":2}\n");
+        let sample = read_probe_sample(&source, 16).unwrap();
+        assert_eq!(sample, b"{\"a\":1}\n{\"b\":2}\n");
     }
 
     #[test]
