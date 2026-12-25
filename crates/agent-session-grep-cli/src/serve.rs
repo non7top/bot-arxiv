@@ -2007,6 +2007,38 @@ mod tests {
         );
     }
 
+    /// A message link names the session and the message and nothing else: the
+    /// bearer token must never end up in a link that gets pasted around.
+    #[test]
+    fn embedded_ui_message_links_carry_no_token() {
+        let link = ui_slice("function messageLink(", "\n}");
+        assert!(
+            link.contains("session, message") && !link.to_lowercase().contains("token"),
+            "a message link holds the session and message ids only: {link}"
+        );
+        let open = ui_slice("function openFromHash(", "\n}");
+        assert!(
+            open.contains("get('session')") && open.contains("get('message')"),
+            "the fragment must open the named session and message: {open}"
+        );
+    }
+
+    /// Find runs over the messages on screen and long messages start collapsed;
+    /// a match inside a collapsed message must open it or the hit is invisible.
+    #[test]
+    fn embedded_ui_find_opens_collapsed_messages() {
+        let run = ui_slice("function runFind(", "\n}");
+        assert!(
+            run.contains("expandMessage("),
+            "a found message must be expanded: {run}"
+        );
+        let step = ui_slice("function stepFind(", "\n}");
+        assert!(
+            step.contains("expandMessage("),
+            "stepping to a match must expand it: {step}"
+        );
+    }
+
     /// Closing the context reset `activeHit` but left the `.active` class on the
     /// card, so the sidebar kept showing a selected hit with nothing open.
     #[test]

@@ -214,6 +214,11 @@ input[type="number"] { width: 76px; }
 .msg.user .msg-body { background: var(--user-bubble); }
 .msg.assistant .msg-body { background: transparent; border: 1px solid var(--line); }
 .msg-head .btn { height: 22px; padding: 0 7px; font: 11px var(--sans); }
+.find-count { font: 11px var(--mono); color: var(--text-mute); min-width: 4.5em; }
+.msg.found { outline: 1px dashed var(--line-strong); outline-offset: 4px; border-radius: var(--radius-md); }
+.msg.found.current { outline: 2px solid var(--accent); }
+.msg.collapsed .msg-body { max-height: 12em; overflow: hidden;
+  -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
 .empty { padding: 40px 20px; color: var(--text-mute); font-size: 0.88rem; text-align: center; }
 .empty-block { margin: 14px; padding: 28px 20px; border: 1px dashed var(--line-strong);
   border-radius: var(--radius-lg); color: var(--text-mute); text-align: center; font-size: 0.88rem; }
@@ -344,6 +349,10 @@ pre.preview { margin: 0 16px 20px; max-height: 40vh; overflow: auto; padding: 12
         <div class="detail-actions">
           <select id="contextPolicy" aria-label="Context branch"></select>
           <select id="contextLevel" aria-label="Context detail"></select>
+          <input id="contextFind" type="text" autocomplete="off" spellcheck="false" style="width:150px">
+          <span id="findCount" class="find-count" aria-live="polite"></span>
+          <button id="findPrev" class="btn" type="button" data-i18n="findPrev" disabled></button>
+          <button id="findNext" class="btn" type="button" data-i18n="findNext" disabled></button>
           <button id="refreshContext" class="btn" type="button" data-i18n="refresh"></button>
           <button id="resumePreview" class="btn" type="button" data-i18n="resume"></button>
           <button id="handoff" class="btn" type="button" disabled data-i18n="handoff"></button>
@@ -419,6 +428,15 @@ const I18N = {
     notAnswer: '查询失败:',
     noMessages: '该会话在当前层级下没有消息。',
     showEntity: '查看原文',
+    findPlaceholder: '在会话中查找',
+    findPrev: '上一个',
+    findNext: '下一个',
+    findNone: '无匹配',
+    copyLink: '复制链接',
+    linkCopied: '已复制',
+    linkSet: '已写入地址栏',
+    expand: '展开',
+    collapse: '收起',
     retrievalMode: '检索模式:',
     allProviders: '全部来源',
     policyMainline: '主线',
@@ -487,6 +505,15 @@ const I18N = {
     notAnswer: 'The catalog could not answer: ',
     noMessages: 'This session has no messages at the selected level.',
     showEntity: 'show',
+    findPlaceholder: 'Find in session',
+    findPrev: 'Prev',
+    findNext: 'Next',
+    findNone: 'no match',
+    copyLink: 'link',
+    linkCopied: 'copied',
+    linkSet: 'in address bar',
+    expand: 'expand',
+    collapse: 'collapse',
     retrievalMode: 'retrieval_mode:',
     allProviders: 'All providers',
     policyMainline: 'Mainline',
@@ -512,6 +539,7 @@ function t(key, vars) {
 function applyI18n() {
   document.documentElement.lang = lang === 'zh' ? 'zh' : 'en';
   document.getElementById('query').placeholder = t('searchPlaceholder');
+  document.getElementById('contextFind').placeholder = t('findPlaceholder');
   for (const node of document.querySelectorAll('[data-i18n]')) node.textContent = t(node.dataset.i18n);
   fillSelects();
 }
@@ -1045,10 +1073,30 @@ async function refreshContext() {
         show.title = entityId;
         show.addEventListener('click', () => showEntity(entityId));
         head.appendChild(show);
+        const link = document.createElement('button');
+        link.type = 'button'; link.className = 'btn';
+        text(link, t('copyLink'));
+        link.addEventListener('click', () => copyMessageLink(session, entityId, link));
+        head.appendChild(link);
+        item.dataset.messageId = entityId;
       }
       const bodyNode = document.createElement('div');
       bodyNode.className = 'msg-body';
-      text(bodyNode, source.text || JSON.stringify(source));
+      const shown = source.text || JSON.stringify(source);
+      text(bodyNode, shown);
+      item._text = shown.toLowerCase();
+      if (shown.length > COLLAPSE_CHARS) {
+        item.classList.add('collapsed');
+        const toggle = document.createElement('button');
+        toggle.type = 'button'; toggle.className = 'btn';
+        text(toggle, t('expand'));
+        toggle.addEventListener('click', () => {
+          const collapsed = item.classList.toggle('collapsed');
+          text(toggle, t(collapsed ? 'expand' : 'collapse'));
+        });
+        item._toggle = toggle;
+        head.appendChild(toggle);
+      }
       item.append(head, bodyNode);
       container.appendChild(item);
     }
@@ -1058,7 +1106,11 @@ async function refreshContext() {
       text(empty, t('noMessages'));
       container.appendChild(empty);
     }
-    if (focusNode) focusNode.scrollIntoView({ block: 'center' });
+    if (focusNode) {
+      expandMessage(focusNode);
+      focusNode.scrollIntoView({ block: 'center' });
+    }
+    runFind(false);
     setFeedback('context', '', (body.warnings || []).join(' '));
   } catch (error) {
     if (!currentRequest('context', controller) || activeSession !== session || error.name === 'AbortError' || error.message === 'unauthorized') return;
@@ -1072,6 +1124,86 @@ async function refreshContext() {
   }
 }
 
+/* Long messages (tool output, file dumps) start collapsed; the whole text is in
+   the DOM, so find still sees it. */
+const COLLAPSE_CHARS = 1500;
+let findNodes = [];
+let findIndex = -1;
+
+function expandMessage(item) {
+  if (!item.classList.contains('collapsed')) return;
+  item.classList.remove('collapsed');
+  if (item._toggle) text(item._toggle, t('collapse'));
+}
+
+function setFindCount() {
+  const count = document.getElementById('findCount');
+  const query = document.getElementById('contextFind').value.trim();
+  if (!query) text(count, '');
+  else if (!findNodes.length) text(count, t('findNone'));
+  else text(count, (findIndex + 1) + ' / ' + findNodes.length);
+  const enabled = findNodes.length > 0;
+  document.getElementById('findPrev').disabled = !enabled;
+  document.getElementById('findNext').disabled = !enabled;
+}
+
+/* Substring match over the messages already on screen, case-insensitive. */
+function runFind(jump) {
+  const query = document.getElementById('contextFind').value.trim().toLowerCase();
+  const items = document.getElementById('contextMessages').querySelectorAll('.msg');
+  findNodes = [];
+  for (const item of items) {
+    item.classList.remove('found', 'current');
+    if (query && item._text && item._text.includes(query)) {
+      item.classList.add('found');
+      findNodes.push(item);
+    }
+  }
+  findIndex = findNodes.length ? 0 : -1;
+  if (findNodes.length) findNodes[0].classList.add('current');
+  setFindCount();
+  if (jump && findNodes.length) {
+    expandMessage(findNodes[0]);
+    findNodes[0].scrollIntoView({ block: 'center' });
+  }
+}
+
+function stepFind(direction) {
+  if (!findNodes.length) return;
+  findNodes[findIndex].classList.remove('current');
+  findIndex = (findIndex + direction + findNodes.length) % findNodes.length;
+  const item = findNodes[findIndex];
+  item.classList.add('current');
+  expandMessage(item);
+  item.scrollIntoView({ block: 'center' });
+  setFindCount();
+}
+
+/* A link carries the session and message ids, never the token. */
+function messageLink(session, message) {
+  const url = new URL(window.location.href);
+  url.hash = new URLSearchParams({ session, message }).toString();
+  return url.toString();
+}
+
+async function copyMessageLink(session, message, button) {
+  window.history.replaceState(null, '', messageLink(session, message));
+  let key = 'linkCopied';
+  try { await navigator.clipboard.writeText(messageLink(session, message)); }
+  catch (error) { key = 'linkSet'; }
+  text(button, t(key));
+  setTimeout(() => text(button, t('copyLink')), 1500);
+}
+
+/* Opens the session and message named by the fragment, if any. */
+function openFromHash() {
+  const params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+  const session = params.get('session');
+  if (!session) return;
+  activeHit = params.get('message');
+  loadContext(session);
+}
+
 function closeContext() {
   cancelRequest('context');
   cancelRequest('preview');
@@ -1079,6 +1211,7 @@ function closeContext() {
   document.getElementById('detailEmpty').hidden = false;
   clear(document.getElementById('contextMessages'));
   document.getElementById('contextMessages').setAttribute('aria-busy', 'false');
+  runFind(false);
   document.getElementById('previewOutput').hidden = true;
   clear(document.getElementById('previewOutput'));
   setFeedback('context');
@@ -1161,7 +1294,14 @@ document.getElementById('contextLevel').addEventListener('change', refreshContex
 window.addEventListener('hashchange', () => {
   const fresh = readUrlToken();
   if (fresh) acceptToken(fresh);
+  else if (!document.getElementById('shell').hidden) openFromHash();
 });
+document.getElementById('contextFind').addEventListener('input', () => runFind(true));
+document.getElementById('contextFind').addEventListener('keydown', event => {
+  if (event.key === 'Enter') stepFind(event.shiftKey ? -1 : 1);
+});
+document.getElementById('findNext').addEventListener('click', () => stepFind(1));
+document.getElementById('findPrev').addEventListener('click', () => stepFind(-1));
 document.addEventListener('keydown', event => {
   const editing = document.activeElement && (document.activeElement.matches('input, textarea, select') || document.activeElement.isContentEditable);
   if (event.key === '/' && !editing && document.getElementById('gate').hidden) {
@@ -1171,7 +1311,7 @@ document.addEventListener('keydown', event => {
 });
 
 applyI18n();
-if (token) { document.getElementById('gate').hidden = true; document.getElementById('shell').hidden = false; init(); }
+if (token) { document.getElementById('gate').hidden = true; document.getElementById('shell').hidden = false; init().then(openFromHash); }
 else showGate(false);
 </script>
 </body>

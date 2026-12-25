@@ -50,6 +50,7 @@ class Element {
   dispatch(type, extra = {}) {
     return (this.listeners.get(type) || []).map(handler => handler({ target: this, ...extra }));
   }
+  querySelectorAll() { return []; }
   matches(selector) { return selector.split(',').some(tag => tag.trim().toUpperCase() === this.tagName); }
   checkValidity() {
     if (this.attributes.get('type') !== 'number') return true;
@@ -93,7 +94,7 @@ async function page() {
     removeItem: key => storage.delete(key),
   };
   const window = new Element('window');
-  window.location = { href: 'http://127.0.0.1:8080/' };
+  window.location = { href: 'http://127.0.0.1:8080/', hash: '' };
   window.history = { replaceState() {} };
   window.matchMedia = () => ({ matches: false });
   const pending = [];
