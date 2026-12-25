@@ -184,6 +184,8 @@ struct Case {
     saw_thinking_fallback: bool,
     saw_invalid_ts: bool,
     saw_history_skip: bool,
+    /// A step was left out by source/type, so the report carries the left-out summary.
+    left_out: bool,
 }
 
 /// step 的 content 形态。
@@ -214,20 +216,57 @@ fn big_text() -> String {
     s
 }
 
-/// 一条 conversation step 的 ground truth 正文：content 非空取 content，
-/// 否则 thinking 非空取 thinking，否则不产出消息（与生产一致）。
+/// Ground truth text of a conversation step without tool calls or error: the non-blank
+/// content, then the non-blank thinking, joined by a blank line; no message when both are blank.
 fn step_text(content: &StepContent, thinking: Option<&str>) -> Option<String> {
     let content_text = match content {
         StepContent::Str(s) => s.clone(),
         StepContent::NonString(_) | StepContent::Absent => String::new(),
     };
-    if !content_text.trim().is_empty() {
-        Some(content_text)
-    } else {
-        thinking
-            .filter(|t| !t.trim().is_empty())
-            .map(str::to_string)
+    let parts: Vec<&str> = [Some(content_text.as_str()), thinking]
+        .into_iter()
+        .flatten()
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n\n"))
+}
+
+/// Ground truth text of a step line read back from a span: content, thinking, each tool call
+/// (name, then every string argument) and error, as non-blank parts joined by a blank line.
+fn step_line_text(rec: &Value) -> String {
+    fn strings(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(text) if !text.trim().is_empty() => out.push(text.clone()),
+            Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
+            Value::Object(fields) => fields.values().for_each(|field| strings(field, out)),
+            _ => {}
+        }
     }
+    let field = |key: &str| rec.get(key).and_then(Value::as_str).unwrap_or("");
+    let mut parts: Vec<String> = Vec::new();
+    for text in [field("content"), field("thinking")] {
+        if !text.trim().is_empty() {
+            parts.push(text.to_string());
+        }
+    }
+    for call in rec
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let mut lines = Vec::new();
+        strings(&call["name"], &mut lines);
+        strings(&call["args"], &mut lines);
+        if !lines.is_empty() {
+            parts.push(lines.join("\n"));
+        }
+    }
+    let error = field("error");
+    if !error.trim().is_empty() && error != field("content") {
+        parts.push(error.to_string());
+    }
+    parts.join("\n\n")
 }
 
 fn render_step(
@@ -270,6 +309,7 @@ fn build_case(seed: u64, with_big_field: bool) -> Case {
     let mut saw_thinking_fallback = false;
     let mut saw_invalid_ts = false;
     let mut saw_history_skip = false;
+    let mut left_out = false;
 
     let line_count = 8 + rng.below(28);
     for i in 0..line_count {
@@ -347,7 +387,8 @@ fn build_case(seed: u64, with_big_field: bool) -> Case {
             });
             (record, msg)
         } else if roll < 60 {
-            // SYSTEM step（含未知 source）：绝不产出消息。
+            // A SYSTEM step of an unknown type never produces a message.
+            left_out = true;
             let record = render_step(
                 i as u64,
                 Some("SYSTEM"),
@@ -360,6 +401,7 @@ fn build_case(seed: u64, with_big_field: bool) -> Case {
         } else if roll < 70 {
             // MODEL + CONVERSATION_HISTORY：上下文转储，绝不产出消息。
             saw_history_skip = true;
+            left_out = true;
             let record = render_step(
                 i as u64,
                 Some("MODEL"),
@@ -381,7 +423,8 @@ fn build_case(seed: u64, with_big_field: bool) -> Case {
             );
             (record, None)
         } else if roll < 82 {
-            // 缺失 source 的 step：非会话，静默略过。
+            // A step without a source is not conversation.
+            left_out = true;
             let record = render_step(
                 i as u64,
                 None,
@@ -454,6 +497,7 @@ fn build_case(seed: u64, with_big_field: bool) -> Case {
         saw_thinking_fallback,
         saw_invalid_ts,
         saw_history_skip,
+        left_out,
     }
 }
 
@@ -553,7 +597,7 @@ fn prop_metadata_survives_verbatim() {
             );
             assert_eq!(
                 got.text, want.text,
-                "seed={seed} seq={seq}: 文本必须原样抽取（content 优先、thinking 回退）"
+                "seed={seed} seq={seq}: the text must be the non-blank content and thinking"
             );
             assert_eq!(
                 got.timestamp, want.timestamp,
@@ -585,9 +629,10 @@ fn prop_metadata_survives_verbatim() {
     });
 }
 
-/// 性质 5：坏行只递增 skipped/diagnostics，绝不吞消息；会话身份绝不臆造
-/// （session_native_id 恒 None、provider_session_id 恒 Missing），
-/// diagnostics = 坏行数 + 固定 1 条 identity 说明。
+/// Property 5: a bad line only raises skipped/diagnostics and never swallows a message; the
+/// session identity is never fabricated (session_native_id always None, provider_session_id
+/// always Missing). Diagnostics = bad lines + 1 identity note + 1 summary of the steps that
+/// are not indexed (only when there are any).
 #[test]
 fn prop_malformed_lines_only_skip_and_identity_never_fabricated() {
     for_each_seed(|seed, case| {
@@ -598,8 +643,8 @@ fn prop_malformed_lines_only_skip_and_identity_never_fabricated() {
         );
         assert_eq!(
             report.diagnostics.len(),
-            case.malformed + 1,
-            "seed={seed}: 诊断数必须 = 坏行数 + 固定 identity 说明"
+            case.malformed + 1 + usize::from(case.left_out),
+            "seed={seed}: diagnostics must be bad lines + identity note + left-out summary"
         );
         assert_eq!(
             captured.len(),
@@ -889,14 +934,13 @@ fn prop_golden_mutations_never_panic_and_output_stays_legal() {
                 // 该行的 content（空则 thinking）。变异可以删掉 step_index——
                 // adapter 按契约不依赖它解析——但删不掉这份同源自洽。
                 let source = rec.get("source").and_then(Value::as_str);
-                let expected_source = if m.role == "user" {
-                    "USER_EXPLICIT"
-                } else {
-                    "MODEL"
+                let expected_sources: &[&str] = match m.role.as_str() {
+                    "user" => &["USER_EXPLICIT"],
+                    "assistant" => &["MODEL"],
+                    _ => &["SYSTEM", "SYSTEM_SDK"],
                 };
-                assert_eq!(
-                    source,
-                    Some(expected_source),
+                assert!(
+                    source.is_some_and(|source| expected_sources.contains(&source)),
                     "seed={seed} op={op}: seq={} span 行的 source 必须与角色一致",
                     m.seq
                 );
@@ -906,16 +950,10 @@ fn prop_golden_mutations_never_panic_and_output_stays_legal() {
                     "seed={seed} op={op}: seq={} CONVERSATION_HISTORY 行绝不产出消息",
                     m.seq
                 );
-                let content = rec.get("content").and_then(Value::as_str).unwrap_or("");
-                let thinking = rec.get("thinking").and_then(Value::as_str).unwrap_or("");
-                let expected_text = if !content.trim().is_empty() {
-                    content
-                } else {
-                    thinking
-                };
                 assert_eq!(
-                    m.text, expected_text,
-                    "seed={seed} op={op}: seq={} 正文必须等于 span 行的 content（空则 thinking）",
+                    m.text,
+                    step_line_text(&rec),
+                    "seed={seed} op={op}: seq={} the text must be the span line's fields",
                     m.seq
                 );
             }
