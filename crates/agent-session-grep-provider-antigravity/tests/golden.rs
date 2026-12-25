@@ -135,30 +135,32 @@ fn golden_spans_slice_back_to_exact_source_lines() {
 
 #[test]
 fn tool_activity_stays_unsupported_because_activities_cannot_anchor() {
-    // 双向钉住 tool_activity=Unsupported 的诚实性：
-    // 1) 语料确含文档化的结构化工具记录（step 记录的 `tool_calls` 字段，
-    //    adapter 忽略）——格式有工具记录，不是"格式无记录"；
-    // 2) 所有消息以空 native id 上报（`step_index` 是文件内序号而非跨文档
-    //    durable id），且 adapter 零 activity 输出——per RFC-0002 R5.3 +
-    //    staging fail-closed，活动根本无法锚定，Unsupported 是唯一诚实声明。
-    // 未来若格式获得 per-message id，本测试的断言会失败，强制重评 capability。
+    // Pins both sides of tool_activity=Unsupported:
+    // 1) the corpus does contain structured tool records (the `tool_calls` field of a step),
+    //    which the adapter ignores, so the format has tool records;
+    // 2) the adapter emits no activity. Messages now carry a step-local id (`step<N>-<hash>`,
+    //    prefixed with the conversation id by the CLI), so an anchor exists, but `tool_calls`
+    //    is not parsed into activities yet (issue 29). Re-evaluate the capability when it is.
     let expected = golden::read_expected(EXPECTED_PATH);
     let bytes = golden::read_fixture_verified(FIXTURE_PATH, &expected);
     let (report, sink) = parse_fixture(&bytes);
     assert!(report.committed > 0, "fixture must exercise message output");
     assert!(
         sink.activities.is_empty(),
-        "adapter 不得发出无法锚定的 activity（空 native id 会被 staging fail-closed 丢弃）"
+        "adapter emits no activity yet; if it starts to, re-evaluate the tool_activity capability"
     );
     assert!(
-        !sink.messages.is_empty() && sink.messages.iter().all(|m| m.native_id.trim().is_empty()),
-        "golden 消息全部以空 native id 上报——若未来带上 per-message id，\
-         capability.rs 的 tool_activity 声明必须重新评估"
+        !sink.messages.is_empty()
+            && sink
+                .messages
+                .iter()
+                .all(|m| m.native_id.starts_with("step")),
+        "golden messages carry a step-local native id"
     );
     let text = std::str::from_utf8(&bytes).expect("fixture is UTF-8");
     assert!(
         text.contains("\"tool_calls\""),
-        "golden 语料必须保留文档化的 tool_calls 工具记录形状（如实承认格式有工具记录）"
+        "the golden corpus must keep the documented tool_calls record shape"
     );
 }
 

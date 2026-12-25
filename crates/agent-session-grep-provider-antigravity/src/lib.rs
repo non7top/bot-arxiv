@@ -12,6 +12,12 @@
 //! to `user`, `MODEL` to `assistant`; SYSTEM steps (including
 //! CONVERSATION_HISTORY dumps) are never emitted as messages.
 //!
+//! `transcript_full.jsonl` holds the same steps with long fields in full;
+//! `transcript.jsonl` keeps the first and last 2048 characters of such a field
+//! around a marker. Each message carries a step-local id (`step<N>-<hash>`) that
+//! is equal for both forms of a step, so the store merges them into one message
+//! and keeps the longer text.
+//!
 //! Format evidence: 2026-08-15 provider-evidence-wave research, Antigravity
 //! local sample `~/.gemini/antigravity-cli/brain/` (structural shapes only).
 
@@ -52,6 +58,8 @@ impl Default for AntigravityAdapter {
 /// tool_calls, ...) are silently ignored (forward-compatible).
 #[derive(serde::Deserialize)]
 struct StepRecord {
+    #[serde(default)]
+    step_index: Option<u64>,
     #[serde(default)]
     source: Option<String>,
     #[serde(default)]
@@ -244,15 +252,17 @@ impl ProviderAdapter for AntigravityAdapter {
             };
 
             let timestamp = rec.created_at.as_deref().filter(|t| is_rfc3339(t));
-            // `native_id` is empty: antigravity step_index is a per-file
-            // ordinal, not a durable cross-document id, so a synthetic value
-            // would collide across documents. The composition root derives a
-            // document-scoped id instead.
+            // The id is only unique within one conversation: the composition root adds the
+            // conversation id, or drops it when there is none, which gives a document-scoped id.
+            let native_id = rec
+                .step_index
+                .map(|step| step_local_id(step, role, rec.created_at.as_deref(), text))
+                .unwrap_or_default();
 
             sink.emit_message(MessageEvent {
                 session: None,
                 seq,
-                native_id: "",
+                native_id: &native_id,
                 parent_native_id: None,
                 role,
                 text,
@@ -275,6 +285,38 @@ impl ProviderAdapter for AntigravityAdapter {
         lines.report_oversized(&mut report);
         Ok(report)
     }
+}
+
+/// Characters of a message compared at each end to tell two forms of one step apart.
+const KEY_EDGE_CHARS: usize = 256;
+
+/// Conversation-local id of a step, equal for its truncated and its full form.
+///
+/// `transcript.jsonl` keeps the first and last 2048 characters of a long field around a marker,
+/// so only the edges of the text, the step index, the role and the timestamp are hashed. A step
+/// that differs in any of them gets another id and is kept as its own message.
+fn step_local_id(step_index: u64, role: &str, created_at: Option<&str>, text: &str) -> String {
+    let head_end = text
+        .char_indices()
+        .nth(KEY_EDGE_CHARS)
+        .map_or(text.len(), |(index, _)| index);
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .nth(KEY_EDGE_CHARS - 1)
+        .map_or(0, |(index, _)| index);
+    let mut hasher = blake3::Hasher::new();
+    for part in [
+        role.as_bytes(),
+        created_at.unwrap_or("").as_bytes(),
+        &text.as_bytes()[..head_end],
+        &text.as_bytes()[tail_start..],
+    ] {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    let digest = hasher.finalize().to_hex();
+    format!("step{step_index}-{}", &digest.as_str()[..16])
 }
 
 /// Minimal RFC-3339 shape check for `created_at`:
@@ -454,11 +496,19 @@ mod tests {
         assert_eq!(report.committed, 2);
         assert_eq!(sink.events.len(), 2);
         assert_eq!(sink.events[0].0, 0);
-        assert_eq!(sink.events[0].1, "");
+        assert!(
+            sink.events[0].1.starts_with("step0-"),
+            "{}",
+            sink.events[0].1
+        );
         assert_eq!(sink.events[0].2, "user");
         assert_eq!(sink.events[0].3, "build the project");
         assert_eq!(sink.events[1].0, 1);
-        assert_eq!(sink.events[1].1, "");
+        assert!(
+            sink.events[1].1.starts_with("step2-"),
+            "{}",
+            sink.events[1].1
+        );
         assert_eq!(sink.events[1].2, "assistant");
         assert_eq!(sink.events[1].3, "plan accepted");
         // SYSTEM steps never surface as user/assistant.
@@ -466,6 +516,75 @@ mod tests {
         // Identity is not fabricated: no native id, limitation in diagnostics.
         assert!(report.session_native_id.is_none());
         assert!(!report.diagnostics.is_empty());
+    }
+
+    fn step_ids(transcript: &str) -> Vec<String> {
+        let mut sink = RecordingSink { events: Vec::new() };
+        AntigravityAdapter::new()
+            .parse(transcript.as_bytes(), &mut sink)
+            .unwrap();
+        sink.events.into_iter().map(|event| event.1).collect()
+    }
+
+    fn model_step(step: u64, created_at: &str, content: &str) -> String {
+        format!(
+            "{{\"step_index\":{step},\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"{created_at}\",\"content\":{}}}\n",
+            serde_json::to_string(content).unwrap()
+        )
+    }
+
+    #[test]
+    fn truncated_and_full_forms_of_a_step_share_one_id() {
+        // transcript.jsonl keeps 2048 characters at each end around a marker line.
+        let full = format!(
+            "{}{}{}",
+            "a".repeat(2048),
+            "m".repeat(9000),
+            "z".repeat(2048)
+        );
+        let truncated = format!(
+            "{}\n<truncated 9000 chars>\n{}",
+            "a".repeat(2048),
+            "z".repeat(2048)
+        );
+        let t = "2026-07-03T13:22:16Z";
+        assert_eq!(
+            step_ids(&model_step(12, t, &truncated)),
+            step_ids(&model_step(12, t, &full))
+        );
+    }
+
+    #[test]
+    fn steps_that_differ_get_distinct_ids() {
+        let t = "2026-07-03T13:22:16Z";
+        let base = step_ids(&model_step(3, t, "same text"));
+        assert_ne!(base, step_ids(&model_step(4, t, "same text")), "step index");
+        assert_ne!(
+            base,
+            step_ids(&model_step(3, "2026-07-03T13:22:17Z", "same text")),
+            "timestamp"
+        );
+        assert_ne!(base, step_ids(&model_step(3, t, "other text")), "text");
+        let long = |end: &str| format!("{}{end}", "a".repeat(3000));
+        assert_ne!(
+            step_ids(&model_step(3, t, &long("x"))),
+            step_ids(&model_step(3, t, &long("y"))),
+            "text tail"
+        );
+    }
+
+    #[test]
+    fn step_id_edges_are_cut_on_character_boundaries() {
+        let text = "\u{4e2d}".repeat(1000);
+        let ids = step_ids(&model_step(1, "2026-07-03T13:22:16Z", &text));
+        assert_eq!(ids.len(), 1);
+        assert!(ids[0].starts_with("step1-"));
+    }
+
+    #[test]
+    fn a_step_without_an_index_has_no_native_id() {
+        let line = "{\"source\":\"MODEL\",\"content\":\"hello\"}\n";
+        assert_eq!(step_ids(line), vec![String::new()]);
     }
 
     #[test]

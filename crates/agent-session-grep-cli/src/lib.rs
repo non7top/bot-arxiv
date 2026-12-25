@@ -3486,14 +3486,27 @@ fn enrich_staged(path: &str, variant: &str, staged: &mut StagedBatch) {
     if variant.split('/').next() != Some("antigravity") {
         return;
     }
-    if let Some(observation) = antigravity_sidecar::observe(std::path::Path::new(path)) {
-        if let agent_session_grep_ports::MetadataResolution::Resolved(id) =
-            &observation.provider_session_id
-        {
-            staged.report.session_native_id = Some(id.clone());
-            staged.session_native_id = Some(id.clone());
-        }
-        staged.report.session_observation = observation;
+    let conversation =
+        antigravity_sidecar::observe(std::path::Path::new(path)).and_then(|observation| {
+            let id = match &observation.provider_session_id {
+                agent_session_grep_ports::MetadataResolution::Resolved(id) => Some(id.clone()),
+                _ => None,
+            };
+            if let Some(id) = &id {
+                staged.report.session_native_id = Some(id.clone());
+                staged.session_native_id = Some(id.clone());
+            }
+            staged.report.session_observation = observation;
+            id
+        });
+    // Both transcript files of a conversation write the same steps; scoping the step id to the
+    // conversation makes them one message. Outside a conversation directory the id is dropped
+    // and the message keeps a document-scoped id.
+    for message in &mut staged.messages {
+        message.native_id = match (&conversation, message.native_id.is_empty()) {
+            (Some(id), false) => format!("antigravity:{id}:{}", message.native_id),
+            _ => String::new(),
+        };
     }
 }
 

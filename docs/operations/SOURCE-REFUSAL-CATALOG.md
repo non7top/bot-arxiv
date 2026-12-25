@@ -48,7 +48,7 @@ exists and is not read at all. The layout may change, for example to chunks only
 
 | ID | Case | Today | Target | Status |
 |----|------|-------|--------|--------|
-| R14 | `transcript.jsonl` and `transcript_full.jsonl` of one session are indexed as two sources | repro: one session with about 188 messages gave 380 catalog entries and 376 placements, so every message is stored twice | read every source of a session; `transcript_full` is the reference; entries from any other source are compared with the reference entry of the same step index and dropped when they duplicate it (see the duplicate rule below) | open (repro) |
+| R14 | `transcript.jsonl` and `transcript_full.jsonl` of one session are indexed as two sources | repro: one session with about 188 messages gave 380 catalog entries and 376 placements, so every message is stored twice | read every source of a session; `transcript_full` is the reference; entries from any other source are compared with the reference entry of the same step index and dropped when they duplicate it (see the duplicate rule below) | fixed (issue 10) |
 | R15 | Chunk-only sessions (main file absent) | chunk files are individually unparsable, so such a session yields nothing, or nothing useful after a blanket skip | always reassemble chunks in numeric order into one stream and read it like any other source; it becomes the reference when `transcript_full` is absent | open |
 
 Antigravity stores that discovery does not read at all (the only registered root is
@@ -67,11 +67,13 @@ Antigravity stores that discovery does not read at all (the only registered root
 
 Duplicate rule: no source is skipped because another one probably covers it. Every
 source is read. An entry counts as a duplicate of the reference entry (same session, same
-step index) when its content hash is equal, or when it is a truncated form of it (its
-`truncated_fields` are prefixes of the reference fields and all other fields are equal).
-Duplicates are dropped. An entry that differs from the reference, or has no reference
-entry, is kept and labelled with its source, so differences such as the in-place
-mismatch described under K7 stay visible. Reads are not avoided; they are made cheap by
+step index) when its content hash is equal, or when it is a truncated form of it. A
+truncated field is not a prefix: it is the first 2048 characters, a marker line
+(`<truncated N ...>`), then the last 2048 characters, so the comparison uses the step index,
+role, timestamp and the two ends of the text (implemented in issue 10 as a conversation
+scoped message id; the store keeps the longer text). Duplicates are dropped. An entry that
+differs from the reference, or has no reference entry, is kept and labelled with its
+source, so differences such as the in-place mismatch described under K7 stay visible. Reads are not avoided; they are made cheap by
 streaming, per-entry hashing and appending only new bytes of a growing file.
 
 ## Correct refusals and non-refusals
