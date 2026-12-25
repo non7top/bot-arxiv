@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agent-session-grep-adapters-sqlite"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-application",
  "agent-session-grep-domain",
@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-application"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-adapters-sqlite",
  "agent-session-grep-application",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-domain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "serde",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-ports"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "serde",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-aider"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-antigravity"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-claude"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-cline"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-codebuddy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -149,7 +149,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-codex"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-cursor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-ports",
  "agent-session-grep-testkit",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-grok"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-hermes"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-ports",
  "agent-session-grep-testkit",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-kimi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-openclaw"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-opencode"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-pi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-provider-qoder"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "agent-session-grep-testkit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agent-session-grep-domain",
  "agent-session-grep-ports",
