@@ -127,11 +127,12 @@ class WorkflowContractTests(unittest.TestCase):
                 text,
                 f"{path.name} must not use pull_request_target",
             )
-        # The token may be widened only for the tag-gated publish job and the
-        # release-please job that opens release PRs and tags.
+        # The token may be widened only for the publish and apt-repo jobs of
+        # release.yml and the release-please job that opens release PRs and tags.
+        expected_writers = {"release.yml": 2, "release-please.yml": 1}
         for path in workflow_files():
             widened = path.read_text(encoding="utf-8").count("contents: write")
-            expected = 1 if path.name in ("release.yml", "release-please.yml") else 0
+            expected = expected_writers.get(path.name, 0)
             self.assertEqual(
                 widened,
                 expected,
@@ -240,6 +241,17 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("workflow_run:\n    workflows: [release-please]", text)
         self.assertEqual(text.count("if: needs.tag.outputs.tag != ''"), 2)
         self.assertIn("github.event.workflow_run.head_sha", text)
+
+    def test_apt_repo_job_publishes_only_stable_releases_after_the_release(self) -> None:
+        text = read_workflow("release.yml")
+        job = text.split("\n  apt-repo:\n", 1)[1]
+        self.assertIn("needs.prepare.outputs.is_stable == 'true'", job)
+        self.assertIn("github.event_name != 'workflow_dispatch'", job)
+        self.assertIn("needs: [prepare, publish]", job)
+        self.assertIn("id-token: write", job)
+        self.assertIn("scripts/release/build-deb.sh", job)
+        self.assertIn("apt-cosign/.github/actions/publish-apt-repo@", job)
+        self.assertIn("apt-cosign/.github/actions/fetch-apt-cosign-sign@", job)
 
     def test_release_files_are_attested_and_signed_before_upload(self) -> None:
         text = read_workflow("release.yml")
