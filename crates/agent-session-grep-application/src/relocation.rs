@@ -181,7 +181,8 @@ fn invalid(message: &'static str) -> PortError {
 /// output: historical case, marker lookup and separator handling are identity.
 pub fn legacy_installation_namespace(path: &str, provider_id: &str) -> String {
     let marker = installation_marker(provider_id);
-    let segments: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    let mut segments: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    fold_chunk_directory(provider_id, &mut segments);
     if !marker.is_empty()
         && let Some(index) = segments.iter().rposition(|s| *s == marker)
     {
@@ -192,6 +193,18 @@ pub fn legacy_installation_namespace(path: &str, provider_id: &str) -> String {
         _ => ".".to_string(),
     };
     format!("{provider_id}:{parent}")
+}
+
+/// An Antigravity chunk directory (`logs/chunks/<set>`) belongs to the installation of the
+/// `logs` directory, like the transcript files beside it, so a conversation keeps one session
+/// identity across all of its sources.
+fn fold_chunk_directory<T: AsRef<str>>(provider_id: &str, components: &mut Vec<T>) {
+    if provider_id == "antigravity"
+        && components.len() >= 2
+        && components[components.len() - 2].as_ref() == "chunks"
+    {
+        components.remove(components.len() - 2);
+    }
 }
 
 fn installation_marker(provider_id: &str) -> &'static str {
@@ -250,6 +263,7 @@ pub fn installation_root(path: &str, provider_id: &str) -> PortResult<String> {
     if path.components.is_empty() {
         return Err(invalid("installation root requires a source path"));
     }
+    fold_chunk_directory(provider_id, &mut path.components);
     let marker = installation_marker(provider_id);
     let end = path
         .components
@@ -966,5 +980,28 @@ mod tests {
             assert_eq!(installation_root(source, provider).unwrap(), expected);
         }
         assert!(installation_root("/", "codex").is_err());
+    }
+
+    #[test]
+    fn antigravity_chunk_directories_share_the_installation_of_the_files_beside_them() {
+        let logs = "/Data/brain/id/.system_generated/logs";
+        let main = format!("{logs}/transcript.jsonl");
+        for chunks in [
+            format!("{logs}/chunks/transcript"),
+            format!("{logs}/chunks/transcript_full"),
+        ] {
+            assert_eq!(
+                installation_root(&chunks, "antigravity").unwrap(),
+                installation_root(&main, "antigravity").unwrap()
+            );
+            assert_eq!(
+                legacy_installation_namespace(&chunks, "antigravity"),
+                legacy_installation_namespace(&main, "antigravity")
+            );
+        }
+        assert_eq!(
+            installation_root(&format!("{logs}/chunks/transcript"), "cursor").unwrap(),
+            format!("{logs}/chunks")
+        );
     }
 }
