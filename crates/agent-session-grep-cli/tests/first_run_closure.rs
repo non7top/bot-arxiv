@@ -468,6 +468,129 @@ fn antigravity_transcript_and_transcript_full_index_each_step_once() {
     assert!(stdout(&out).contains("msg_v1_"), "{}", stdout(&out));
 }
 
+fn antigravity_step(index: u64, source: &str, content: &str) -> String {
+    format!(
+        "{{\"step_index\":{index},\"source\":\"{source}\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-08-14T01:00:0{index}Z\",\"content\":{}}}\n",
+        serde_json::to_string(content).unwrap()
+    )
+}
+
+/// Writes `stream` as numbered slices, the first cut inside a two-byte character and the second
+/// inside a line, the way Antigravity cuts its transcript.
+fn write_antigravity_chunks(dir: &std::path::Path, stream: &str) {
+    std::fs::create_dir_all(dir).expect("create chunk dir");
+    let bytes = stream.as_bytes();
+    let first = bytes.iter().position(|&byte| byte >= 0x80).unwrap() + 1;
+    let second = first + 50;
+    for (number, slice) in [&bytes[..first], &bytes[first..second], &bytes[second..]]
+        .into_iter()
+        .enumerate()
+    {
+        std::fs::write(dir.join(format!("{number:08}.jsonl")), slice).expect("write chunk");
+    }
+}
+
+fn antigravity_logs(sb: &Sandbox, id: &str) -> PathBuf {
+    let logs = sb
+        .home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs).expect("create antigravity logs dir");
+    logs
+}
+
+fn count(db: &std::path::Path, sql: &str) -> i64 {
+    rusqlite::Connection::open(db)
+        .expect("open db")
+        .query_row(sql, [], |row| row.get(0))
+        .expect("count rows")
+}
+
+#[test]
+fn antigravity_session_with_only_chunk_files_is_indexed_completely() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("agy-chunks.db");
+    let db_s = db.to_string_lossy().into_owned();
+    let logs = antigravity_logs(&sb, "11111111-2222-4333-8444-555555555555");
+    let stream = format!(
+        "{}{}{}",
+        antigravity_step(0, "USER_EXPLICIT", "caf\u{e9} firstneedle prompt"),
+        antigravity_step(1, "MODEL", "middle reply with secondneedle inside"),
+        antigravity_step(2, "MODEL", "closing thirdneedle reply"),
+    );
+    write_antigravity_chunks(&logs.join("chunks").join("transcript"), &stream);
+
+    let synced = sb.run(&["--db", &db_s, "--robot", "sync", "--discover"]);
+    assert!(
+        synced.status.success(),
+        "stdout={} stderr={}",
+        stdout(&synced),
+        stderr(&synced)
+    );
+
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM catalog WHERE id LIKE 'msg_v1_%'"),
+        3,
+        "every step must survive the cuts"
+    );
+    for needle in ["firstneedle", "secondneedle", "thirdneedle"] {
+        let out = sb.run(&["--db", &db_s, "search", needle]);
+        assert!(out.status.success(), "stderr={}", stderr(&out));
+        assert!(
+            stdout(&out).contains("msg_v1_"),
+            "{needle}: {}",
+            stdout(&out)
+        );
+    }
+}
+
+#[test]
+fn antigravity_chunks_next_to_the_main_files_add_no_messages() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("agy-both.db");
+    let db_s = db.to_string_lossy().into_owned();
+    let logs = antigravity_logs(&sb, "11111111-2222-4333-8444-555555555555");
+    let stream = format!(
+        "{}{}{}",
+        antigravity_step(0, "USER_EXPLICIT", "caf\u{e9} first prompt"),
+        antigravity_step(1, "MODEL", "middle reply"),
+        antigravity_step(2, "MODEL", "closing reply"),
+    );
+    std::fs::write(logs.join("transcript.jsonl"), &stream).expect("write transcript");
+    std::fs::write(logs.join("transcript_full.jsonl"), &stream).expect("write transcript_full");
+    write_antigravity_chunks(&logs.join("chunks").join("transcript"), &stream);
+    write_antigravity_chunks(&logs.join("chunks").join("transcript_full"), &stream);
+
+    let synced = sb.run(&["--db", &db_s, "--robot", "sync", "--discover"]);
+    assert!(
+        synced.status.success(),
+        "stdout={} stderr={}",
+        stdout(&synced),
+        stderr(&synced)
+    );
+
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) FROM catalog WHERE id LIKE 'msg_v1_%'"),
+        3,
+        "four copies of a step are one message"
+    );
+    // The four sources hold the same bytes, so they are one document.
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM message_placements"), 3);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(DISTINCT session_id) FROM message_placements"
+        ),
+        1,
+        "chunk directories must join the session of the transcript files beside them"
+    );
+    assert_eq!(count(&db, "SELECT COUNT(*) FROM source_scans"), 4);
+}
+
 #[test]
 fn sync_skips_an_oversized_record_and_indexes_the_records_around_it() {
     let sb = Sandbox::new();

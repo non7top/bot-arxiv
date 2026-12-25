@@ -49,21 +49,184 @@ fn fingerprint_reader(reader: &mut dyn Read) -> PortResult<(u64, String)> {
 
 /// 元数据复核：len + mtime 任一变化即 [`PortError::SnapshotChanged`]。
 fn verify_metadata(meta: &std::fs::Metadata, snap: &SourceSnapshot) -> PortResult<()> {
-    if meta.len() != snap.len {
+    verify_len_mtime(meta.len(), mtime_ms(meta)?, snap)
+}
+
+fn verify_len_mtime(len: u64, mtime: i64, snap: &SourceSnapshot) -> PortResult<()> {
+    if len != snap.len {
         return Err(PortError::SnapshotChanged(format!(
-            "len {} -> {}",
-            snap.len,
-            meta.len()
+            "len {} -> {len}",
+            snap.len
         )));
     }
-    let current_mtime = mtime_ms(meta)?;
-    if current_mtime != snap.mtime_ms {
+    if mtime != snap.mtime_ms {
         return Err(PortError::SnapshotChanged(format!(
-            "mtime {} -> {current_mtime}",
+            "mtime {} -> {mtime}",
             snap.mtime_ms
         )));
     }
     Ok(())
+}
+
+/// One numbered slice (`00000007.jsonl`) of a transcript stream.
+struct ChunkPart {
+    path: PathBuf,
+    index: u64,
+    len: u64,
+    mtime_ms: i64,
+}
+
+/// A directory of numbered slices read as the one stream they were cut from.
+///
+/// Antigravity cuts its transcript into fixed-size slices through lines and UTF-8 characters,
+/// so only the concatenation parses. A missing number ends the stream with a newline, so the
+/// bytes on either side of the gap never fuse into one record.
+struct ChunkSet {
+    parts: Vec<ChunkPart>,
+    len: u64,
+    mtime_ms: i64,
+}
+
+fn chunk_index(name: &std::ffi::OsStr) -> Option<u64> {
+    let stem = name.to_str()?.strip_suffix(".jsonl")?;
+    if stem.is_empty() || !stem.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    stem.parse().ok()
+}
+
+impl ChunkSet {
+    fn list(dir: &Path) -> PortResult<Self> {
+        let mut parts = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(backend)? {
+            let entry = entry.map_err(backend)?;
+            let Some(index) = chunk_index(&entry.file_name()) else {
+                continue;
+            };
+            let meta = std::fs::symlink_metadata(entry.path()).map_err(backend)?;
+            if !meta.is_file() {
+                continue;
+            }
+            parts.push(ChunkPart {
+                path: entry.path(),
+                index,
+                len: meta.len(),
+                mtime_ms: mtime_ms(&meta)?,
+            });
+        }
+        parts.sort_by(|a, b| (a.index, &a.path).cmp(&(b.index, &b.path)));
+        let mut len = 0_u64;
+        let mut mtime_ms = 0_i64;
+        let mut previous = None;
+        for part in &parts {
+            if previous.is_some_and(|prior| part.index != prior + 1) {
+                len += 1;
+            }
+            previous = Some(part.index);
+            len += part.len;
+            mtime_ms = mtime_ms.max(part.mtime_ms);
+        }
+        Ok(Self {
+            parts,
+            len,
+            mtime_ms,
+        })
+    }
+
+    fn into_reader(self) -> ChunkReader {
+        ChunkReader {
+            parts: self.parts.into_iter(),
+            current: None,
+            previous: None,
+            separator_pending: false,
+        }
+    }
+}
+
+/// Whether `dir` holds at least one numbered slice, i.e. is a source made of chunks.
+pub fn is_chunk_set(dir: &Path) -> bool {
+    ChunkSet::list(dir).is_ok_and(|set| !set.parts.is_empty())
+}
+
+struct ChunkReader {
+    parts: std::vec::IntoIter<ChunkPart>,
+    current: Option<std::io::Take<File>>,
+    previous: Option<u64>,
+    separator_pending: bool,
+}
+
+impl Read for ChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.separator_pending {
+                self.separator_pending = false;
+                buf[0] = b'\n';
+                return Ok(1);
+            }
+            if let Some(file) = &mut self.current {
+                let read = file.read(buf)?;
+                if read > 0 {
+                    return Ok(read);
+                }
+                self.current = None;
+            }
+            let Some(part) = self.parts.next() else {
+                return Ok(0);
+            };
+            self.separator_pending = self.previous.is_some_and(|prior| part.index != prior + 1);
+            self.previous = Some(part.index);
+            self.current = Some(File::open(&part.path)?.take(part.len));
+        }
+    }
+}
+
+fn capture_chunks(dir: &Path) -> PortResult<SourceSnapshot> {
+    let set = ChunkSet::list(dir)?;
+    let (len, mtime_ms) = (set.len, set.mtime_ms);
+    let (read_len, fingerprint) = fingerprint_reader(&mut set.into_reader())?;
+    if read_len != len {
+        return Err(PortError::SnapshotChanged(format!(
+            "len changed during capture {len} -> {read_len}"
+        )));
+    }
+    let snap = SourceSnapshot {
+        path: dir.to_string_lossy().into_owned(),
+        len,
+        mtime_ms,
+        fingerprint,
+    };
+    verify_chunk_metadata(dir, &snap)?;
+    Ok(snap)
+}
+
+fn verify_chunk_metadata(dir: &Path, snap: &SourceSnapshot) -> PortResult<()> {
+    let set = ChunkSet::list(dir)?;
+    verify_len_mtime(set.len, set.mtime_ms, snap)
+}
+
+fn verify_chunks(dir: &Path, snap: &SourceSnapshot) -> PortResult<()> {
+    let set = ChunkSet::list(dir)?;
+    verify_len_mtime(set.len, set.mtime_ms, snap)?;
+    let (read_len, fingerprint) = fingerprint_reader(&mut set.into_reader())?;
+    if read_len != snap.len {
+        return Err(PortError::SnapshotChanged(format!(
+            "len changed during verification {} -> {read_len}",
+            snap.len
+        )));
+    }
+    if fingerprint != snap.fingerprint {
+        return Err(PortError::SnapshotChanged(
+            "fingerprint changed (content replaced at same len)".into(),
+        ));
+    }
+    verify_chunk_metadata(dir, snap)
+}
+
+fn is_directory(path: &Path) -> PortResult<bool> {
+    Ok(std::fs::metadata(path).map_err(backend)?.is_dir())
 }
 
 /// Capture `(len, mtime, BLAKE3)` with one fixed-buffer pass.
@@ -72,6 +235,9 @@ fn verify_metadata(meta: &std::fs::Metadata, snap: &SourceSnapshot) -> PortResul
 /// logical backup so committed WAL frames are included, with a `sqlite:`
 /// fingerprint prefix identifying the logical verification strategy.
 pub fn capture(path: &Path) -> PortResult<SourceSnapshot> {
+    if is_directory(path)? {
+        return capture_chunks(path);
+    }
     let mut header = [0; 16];
     let mut file = File::open(path).map_err(backend)?;
     if file.read(&mut header).map_err(backend)? == header.len() && &header == b"SQLite format 3\0" {
@@ -155,6 +321,7 @@ pub struct FileSource {
     path: PathBuf,
     snapshot: SourceSnapshot,
     _temporary: Option<std::sync::Arc<tempfile::TempPath>>,
+    chunked: bool,
 }
 
 impl ReadOnlySource for FileSource {
@@ -163,6 +330,14 @@ impl ReadOnlySource for FileSource {
     }
 
     fn open(&self) -> PortResult<Box<dyn BufRead + Send + '_>> {
+        if self.chunked {
+            let set = ChunkSet::list(&self.path)?;
+            verify_len_mtime(set.len, set.mtime_ms, &self.snapshot)?;
+            return Ok(Box::new(BufReader::with_capacity(
+                SOURCE_IO_BUFFER_BYTES,
+                set.into_reader(),
+            )));
+        }
         let file = File::open(&self.path).map_err(backend)?;
         // 每次重开都先核对 len/mtime：并发改写（含等长替换的 mtime 变化）在此
         // 被尽早拒绝，避免在"过期视图"上继续解析。
@@ -184,19 +359,28 @@ pub fn open_snapshot_source(path: &Path, snapshot: &SourceSnapshot) -> PortResul
             path: copy.to_path_buf(),
             snapshot: current,
             _temporary: Some(std::sync::Arc::new(copy)),
+            chunked: false,
         });
     }
-    let meta = std::fs::metadata(path).map_err(backend)?;
-    verify_metadata(&meta, snapshot)?;
+    let chunked = is_directory(path)?;
+    if chunked {
+        verify_chunk_metadata(path, snapshot)?;
+    } else {
+        verify_metadata(&std::fs::metadata(path).map_err(backend)?, snapshot)?;
+    }
     Ok(FileSource {
         path: path.to_path_buf(),
         snapshot: snapshot.clone(),
         _temporary: None,
+        chunked,
     })
 }
 
 /// Final pre-commit verification: metadata + captured-range BLAKE3, all streamed.
 pub fn verify_snapshot(path: &Path, snap: &SourceSnapshot) -> PortResult<()> {
+    if is_directory(path)? {
+        return verify_chunks(path, snap);
+    }
     if snap.fingerprint.starts_with("sqlite:") {
         let copy = sqlite_snapshot(path)?;
         return verify_sqlite_snapshot(snap, &capture_file(&copy)?);
@@ -496,6 +680,65 @@ mod tests {
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf).unwrap();
         assert_eq!(buf, b"BBBBBBBBBB");
+    }
+
+    fn read_all(source: &FileSource) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        source.open().unwrap().read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn chunk_directory_reads_as_the_stream_it_was_cut_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = "{\"a\":\"h\u{e9}llo\"}\n{\"b\":2}\n".as_bytes();
+        // The cut lands inside the two-byte character; names sort differently as text and numbers.
+        let cut = whole.iter().position(|&byte| byte == 0xc3).unwrap() + 1;
+        write_file(dir.path(), "00000009.jsonl", &whole[cut..]);
+        write_file(dir.path(), "00000008.jsonl", &whole[..cut]);
+        write_file(dir.path(), "notes.txt", b"not a chunk");
+
+        let (snap, source) = read_verified(dir.path()).unwrap();
+        assert_eq!(read_all(&source), whole);
+        assert_eq!(snap.len, whole.len() as u64);
+        assert_eq!(snap.fingerprint, blake3::hash(whole).to_hex().to_string());
+        assert!(is_chunk_set(dir.path()));
+    }
+
+    #[test]
+    fn a_missing_chunk_number_ends_the_line_instead_of_fusing_records() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "00000001.jsonl", b"{\"a\":1}\n{\"b\"");
+        write_file(dir.path(), "00000003.jsonl", b":2}\n{\"c\":3}\n");
+
+        let (snap, source) = read_verified(dir.path()).unwrap();
+        assert_eq!(read_all(&source), b"{\"a\":1}\n{\"b\"\n:2}\n{\"c\":3}\n");
+        assert_eq!(snap.len, 25);
+    }
+
+    #[test]
+    fn chunk_directory_changes_are_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "00000000.jsonl", b"{\"a\":1}\n");
+        let snap = capture(dir.path()).unwrap();
+        verify_snapshot(dir.path(), &snap).unwrap();
+
+        write_file(dir.path(), "00000001.jsonl", b"{\"b\":2}\n");
+        assert!(matches!(
+            verify_snapshot(dir.path(), &snap),
+            Err(PortError::SnapshotChanged(_))
+        ));
+        assert!(matches!(
+            open_snapshot_source(dir.path(), &snap),
+            Err(PortError::SnapshotChanged(_))
+        ));
+    }
+
+    #[test]
+    fn a_directory_without_chunk_files_is_not_a_chunk_set() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), "transcript.jsonl", b"{}\n");
+        assert!(!is_chunk_set(dir.path()));
     }
 
     #[test]

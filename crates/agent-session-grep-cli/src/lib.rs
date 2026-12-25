@@ -3646,11 +3646,11 @@ const PROVIDER_DISCOVERY_ROOTS: &[(&str, &str, &str)] = &[
     ("cline", ".cline/data/tasks", "json"),
 ];
 
-/// Directory names discovery must not descend into, per provider.
-fn discovery_skip_dirs(provider_id: &str) -> &'static [&'static str] {
+/// Directory names whose subdirectories are sources made of numbered chunk files, per provider.
+fn discovery_chunk_parents(provider_id: &str) -> &'static [&'static str] {
     match provider_id {
-        // Antigravity also writes `logs/chunks/**`: fixed-size slices of the transcript
-        // that cut through lines and UTF-8 characters, so no provider can probe them.
+        // Antigravity also writes `logs/chunks/{transcript,transcript_full}/NNNNNNNN.jsonl`:
+        // fixed-size slices that cut through lines, readable only joined in order.
         "antigravity" => &["chunks"],
         _ => &[],
     }
@@ -3837,10 +3837,13 @@ fn registered_provider_hints(
 /// provider 的源设置 `relation_complete = false`，从而不推导 tombstone（R2）。
 ///
 /// 不跟随符号链接（避免循环 / 越出数据根）；不读取文件内容，只枚举路径。
+///
+/// 名字在 `chunk_parents` 里的目录不被当作普通目录下钻：其含编号分片文件的子目录
+/// 各自作为一个源（路径是子目录本身）。
 fn discover_provider_sources(
     root: &std::path::Path,
     extension: &str,
-    skip_dirs: &[&str],
+    chunk_parents: &[&str],
 ) -> (Vec<String>, bool) {
     let mut paths = Vec::new();
     let mut complete = true;
@@ -3881,11 +3884,13 @@ fn discover_provider_sources(
                 continue;
             }
             if file_type.is_dir() {
-                let skipped = path
+                let chunk_parent = path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| skip_dirs.contains(&name));
-                if !skipped {
+                    .is_some_and(|name| chunk_parents.contains(&name));
+                if chunk_parent {
+                    complete &= collect_chunk_sets(&path, &mut paths);
+                } else {
                     stack.push(path);
                 }
             } else if file_type.is_file()
@@ -3897,6 +3902,30 @@ fn discover_provider_sources(
     }
     paths.sort();
     (paths, complete)
+}
+
+/// Adds each subdirectory of `parent` that holds chunk files as a source; false when `parent`
+/// could not be listed completely.
+fn collect_chunk_sets(parent: &std::path::Path, paths: &mut Vec<String>) -> bool {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            complete = false;
+            continue;
+        };
+        let path = entry.path();
+        if file_type.is_dir() && agent_session_grep_adapters_sqlite::is_chunk_set(&path) {
+            paths.push(source_path_identity(&path.to_string_lossy()));
+        }
+    }
+    complete
 }
 
 /// Per-provider result of `sync --discover`.
@@ -3968,7 +3997,7 @@ fn sync_discover(
         if let Some(extension) = extension {
             for root in roots.into_values() {
                 let (found, root_complete) =
-                    discover_provider_sources(&root, extension, discovery_skip_dirs(&pid));
+                    discover_provider_sources(&root, extension, discovery_chunk_parents(&pid));
                 for path in found {
                     let key =
                         agent_session_grep_application::relocation::normalize_absolute_path(&path)
@@ -6198,32 +6227,35 @@ mod tests {
     }
 
     #[test]
-    fn discover_provider_sources_skips_named_directories() {
+    fn discover_provider_sources_returns_each_chunk_directory_as_one_source() {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("session").join("logs");
-        let chunks = logs.join("chunks").join("transcript");
-        std::fs::create_dir_all(&chunks).unwrap();
+        let chunks = logs.join("chunks");
+        std::fs::create_dir_all(chunks.join("transcript")).unwrap();
+        std::fs::create_dir_all(chunks.join("transcript_full")).unwrap();
+        std::fs::create_dir_all(chunks.join("empty")).unwrap();
         std::fs::write(logs.join("transcript.jsonl"), b"fixture").unwrap();
-        std::fs::write(chunks.join("00000001.jsonl"), b"fixture").unwrap();
+        std::fs::write(chunks.join("transcript/00000000.jsonl"), b"fixture").unwrap();
+        std::fs::write(chunks.join("transcript/00000001.jsonl"), b"fixture").unwrap();
+        std::fs::write(chunks.join("transcript_full/00000000.jsonl"), b"fixture").unwrap();
 
         let (paths, complete) = discover_provider_sources(dir.path(), "jsonl", &["chunks"]);
         assert!(complete);
-        assert_eq!(
-            paths.len(),
-            1,
-            "chunk slices must not be sources: {paths:?}"
-        );
-        assert!(paths[0].ends_with("logs/transcript.jsonl"));
+        assert_eq!(paths.len(), 3, "{paths:?}");
+        assert!(paths[0].ends_with("logs/chunks/transcript"));
+        assert!(paths[1].ends_with("logs/chunks/transcript_full"));
+        assert!(paths[2].ends_with("logs/transcript.jsonl"));
+        // Without the provider rule the slices are ordinary files.
         assert_eq!(
             discover_provider_sources(dir.path(), "jsonl", &[]).0.len(),
-            2
+            4
         );
     }
 
     #[test]
-    fn discovery_skips_chunk_slices_only_for_antigravity() {
-        assert_eq!(discovery_skip_dirs("antigravity"), &["chunks"]);
-        assert!(discovery_skip_dirs("claude-code").is_empty());
+    fn chunk_directories_are_discovered_only_for_antigravity() {
+        assert_eq!(discovery_chunk_parents("antigravity"), &["chunks"]);
+        assert!(discovery_chunk_parents("claude-code").is_empty());
     }
 
     #[test]

@@ -20,7 +20,8 @@ mod trace;
 pub use cas::{cas_activate, read_current, write_current};
 pub use lease::WriterLease;
 pub use source_fs::{
-    FileSource, SnapshotFs, capture, open_snapshot_source, read_verified, verify_snapshot,
+    FileSource, SnapshotFs, capture, is_chunk_set, open_snapshot_source, read_verified,
+    verify_snapshot,
 };
 
 use agent_session_grep_application::{fts_tokens_cjk, parse_search_instant};

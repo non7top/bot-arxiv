@@ -49,7 +49,7 @@ exists and is not read at all. The layout may change, for example to chunks only
 | ID | Case | Today | Target | Status |
 |----|------|-------|--------|--------|
 | R14 | `transcript.jsonl` and `transcript_full.jsonl` of one session are indexed as two sources | repro: one session with about 188 messages gave 380 catalog entries and 376 placements, so every message is stored twice | read every source of a session; `transcript_full` is the reference; entries from any other source are compared with the reference entry of the same step index and dropped when they duplicate it (see the duplicate rule below) | fixed (issue 10) |
-| R15 | Chunk-only sessions (main file absent) | chunk files are individually unparsable, so such a session yields nothing, or nothing useful after a blanket skip | always reassemble chunks in numeric order into one stream and read it like any other source; it becomes the reference when `transcript_full` is absent | open |
+| R15 | Chunk-only sessions (main file absent) | chunk files are individually unparsable, so such a session yields nothing, or nothing useful after a blanket skip | always reassemble chunks in numeric order into one stream and read it like any other source; it becomes the reference when `transcript_full` is absent | fixed (issue 11): each chunk directory is one source; a gap in the numbering ends the line so records on either side never fuse |
 
 Antigravity stores that discovery does not read at all (the only registered root is
 `.gemini/antigravity-cli/brain`, `*.jsonl`, in `PROVIDER_DISCOVERY_ROOTS`):
@@ -86,7 +86,7 @@ streaming, per-entry hashing and appending only new bytes of a growing file.
 | K4 | SQLite file lacks the provider's tables | Not that provider's database (U2). |
 | K5 | Sink or serialization errors inside a provider (`emit` failures) | Internal errors, not data problems. |
 | K6 | Source changed while being read | Already deferred to the next run instead of failing. |
-| K7 | Antigravity `logs/chunks/**` slices | Each chunk is a 102400-byte piece of `transcript.jsonl` or `transcript_full.jsonl`, cut through lines and characters. Checked on one machine (127 sessions): in 110 of the 112 sessions that have chunks, the chunks joined in order are byte-identical to the main file; in the other 2 they cover only the later part (they start at a later step), and in 3 of those 4 files that part is an exact tail of the main file. In 1 file (`transcript`, one session) the chunks differ in place from the main file in 8611 bytes. Skipping is therefore not lossless in every case, and it would lose everything if Antigravity stops writing the main files. A blanket skip is an interim measure only; see R15. |
+| K7 | Antigravity `logs/chunks/**` slices | Each chunk is a 102400-byte piece of `transcript.jsonl` or `transcript_full.jsonl`, cut through lines and characters. Checked on one machine (127 sessions): in 110 of the 112 sessions that have chunks, the chunks joined in order are byte-identical to the main file; in the other 2 they cover only the later part (they start at a later step), and in 3 of those 4 files that part is an exact tail of the main file. In 1 file (`transcript`, one session) the chunks differ in place from the main file in 8611 bytes. Skipping was therefore not lossless in every case, and would have lost everything if Antigravity stopped writing the main files; the chunks are now read as one stream per directory (R15), and their steps merge with the main files by the step id of R14. |
 
 ## Working order
 
