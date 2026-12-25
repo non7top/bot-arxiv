@@ -3510,6 +3510,9 @@ fn enrich_staged(path: &str, variant: &str, staged: &mut StagedBatch) {
             staged.report.session_observation = observation;
             id
         });
+    if conversation.is_some() {
+        staged.report.session_title = antigravity_sidecar::title(std::path::Path::new(path));
+    }
     // Both transcript files of a conversation write the same steps; scoping the step id to the
     // conversation makes them one message. Outside a conversation directory the id is dropped
     // and the message keeps a document-scoped id.
