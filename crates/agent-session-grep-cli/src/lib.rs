@@ -1354,6 +1354,7 @@ const KNOWN_SUBCOMMANDS: &[&str] = &[
     "get",
     "show",
     "list",
+    "sessions",
     "context",
     "status",
     "mcp",
@@ -1441,6 +1442,12 @@ fn subcommand_help_text(cmd: &str) -> &'static str {
             "list [limit]: list entities in a stable order (default 20).\n\
                    Example: agent-session-grep --db <path> list 50\n\
                    Flags (after the subcommand): --cursor <token> paging"
+        }
+        "sessions" => {
+            "sessions: list sessions, newest activity first, with title, provider, repo, working directory, first/last timestamp and message count.\n\
+                   Example: agent-session-grep --db <path> --robot sessions --provider claude --since 7d --max-items 50\n\
+                   Flags: --provider <id> (repeatable), --since <time>, --until <time>, --repo <slug>, --cursor <token>, --max-items <n>, --max-bytes <n>\n\
+                   Fields that are not known yet are null; a session indexed before this projection existed shows null activity until its source is synced again."
         }
         "context" => {
             "context <ses-id>: assemble the full context of a session (message chain + evidence spans).\n\
@@ -2646,6 +2653,39 @@ fn dispatch(
             })?;
             let (outcome, data, page, warnings) = render(response);
             Ok(("list", outcome, data, page, warnings))
+        }
+        "sessions" => {
+            let mut args = rest.to_vec();
+            let cursor = extract_flag(&mut args, "--cursor")?;
+            let max_items = extract_flag(&mut args, "--max-items")?;
+            let max_bytes = extract_flag(&mut args, "--max-bytes")?;
+            let providers = extract_repeated_flag(&mut args, "--provider")?;
+            let since = extract_flag(&mut args, "--since")?;
+            let until = extract_flag(&mut args, "--until")?;
+            let repo = extract_flag(&mut args, "--repo")?;
+            let filters = search_filters_from_flags(
+                &providers,
+                since.as_deref(),
+                until.as_deref(),
+                repo.as_deref(),
+                app_clock_ms(),
+            )?;
+            let budget = budget_from_flags(max_items.as_deref(), max_bytes.as_deref(), None)?;
+            no_extra_args(&args, 0, "sessions")?;
+            let limit = if max_items.is_some() {
+                budget.max_items
+            } else {
+                20
+            };
+            let app = resume_app(store);
+            let response = app.handle(AppRequest::SessionSummaries {
+                filters,
+                limit,
+                cursor,
+                budget,
+            })?;
+            let (outcome, data, page, warnings) = render(response);
+            Ok(("sessions", outcome, data, page, warnings))
         }
         // context：装配一个会话的分支消息链 + 证据区间（CONTRACT §1-2）。
         "context" => {
@@ -5533,6 +5573,24 @@ fn render(
             });
             (outcome, data, page, Vec::new())
         }
+        AppResponse::SessionSummaries {
+            sessions,
+            next_cursor,
+            generation,
+            truncation,
+        } => {
+            let outcome = outcome_of(&truncation);
+            let page = protocol::Page {
+                has_more: next_cursor.is_some(),
+                next_cursor,
+            };
+            let data = serde_json::json!({
+                "sessions": sessions,
+                "generation": generation,
+                "truncation": truncation_json(&truncation),
+            });
+            (outcome, data, page, Vec::new())
+        }
         AppResponse::Context {
             session_id,
             session,
@@ -6972,7 +7030,7 @@ mod tests {
 
     // ---- help/version 提前拦截（ADR-0006，R3）----
 
-    const KNOWN_COMMANDS: [&str; 20] = [
+    const KNOWN_COMMANDS: [&str; 21] = [
         "ingest",
         "sync",
         "index",
@@ -6985,6 +7043,7 @@ mod tests {
         "get",
         "show",
         "list",
+        "sessions",
         "context",
         "status",
         "mcp",

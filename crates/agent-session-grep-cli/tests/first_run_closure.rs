@@ -503,6 +503,134 @@ fn context_of_a_session_with_a_broken_line_succeeds_with_a_warning() {
 }
 
 #[test]
+fn sessions_lists_newest_activity_first_with_filters_and_paging() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("sessions.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let project = sb.home.join(".claude").join("projects").join("demo");
+    std::fs::create_dir_all(&project).expect("create claude project root");
+    let line = |sid: &str, uuid: &str, parent: &str, stamp: &str, text: &str| {
+        format!(
+            r#"{{"type":"user","uuid":"{uuid}","parentUuid":{parent},"sessionId":"{sid}","timestamp":"{stamp}","cwd":"/work/demo","message":{{"role":"user","content":"{text}"}}}}"#
+        )
+    };
+    let older = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let newer = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let files = [
+        (
+            older,
+            [
+                line(
+                    older,
+                    "a1",
+                    "null",
+                    "2026-08-10T01:00:00.000Z",
+                    "older question",
+                ),
+                line(
+                    older,
+                    "a2",
+                    "\"a1\"",
+                    "2026-08-10T02:00:00.000Z",
+                    "older follow up",
+                ),
+            ],
+        ),
+        (
+            newer,
+            [
+                line(
+                    newer,
+                    "b1",
+                    "null",
+                    "2026-08-14T01:00:00.000Z",
+                    "newer question",
+                ),
+                line(
+                    newer,
+                    "b2",
+                    "\"b1\"",
+                    "2026-08-14T03:00:00.000Z",
+                    "newer follow up",
+                ),
+            ],
+        ),
+    ];
+    let mut paths = Vec::new();
+    for (sid, body) in &files {
+        let path = project.join(format!("{sid}.jsonl"));
+        std::fs::write(&path, format!("{}\n", body.join("\n"))).expect("write transcript");
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let mut sync_args = vec!["--db", db_s.as_str(), "--robot", "sync"];
+    sync_args.extend(paths.iter().map(String::as_str));
+    let synced = sb.run(&sync_args);
+    assert!(synced.status.success(), "{}", stderr(&synced));
+
+    let frame = |args: &[&str]| -> serde_json::Value {
+        let mut full = vec!["--db", db_s.as_str(), "--robot", "sessions"];
+        full.extend_from_slice(args);
+        let out = sb.run(&full);
+        assert!(
+            out.status.success(),
+            "stdout={} stderr={}",
+            stdout(&out),
+            stderr(&out)
+        );
+        serde_json::from_str(stdout(&out).lines().next().expect("frame")).expect("json")
+    };
+
+    let all = frame(&[]);
+    let sessions = all["data"]["sessions"].as_array().expect("sessions");
+    assert_eq!(sessions.len(), 2, "{all}");
+    assert_eq!(
+        sessions[0]["last_timestamp"], "2026-08-14T03:00:00.000Z",
+        "{all}"
+    );
+    assert_eq!(
+        sessions[0]["first_timestamp"], "2026-08-14T01:00:00.000Z",
+        "{all}"
+    );
+    assert_eq!(sessions[0]["message_count"], 2, "{all}");
+    assert_eq!(sessions[0]["provider"], "claude-code", "{all}");
+    assert_eq!(
+        sessions[1]["last_timestamp"], "2026-08-10T02:00:00.000Z",
+        "{all}"
+    );
+    assert!(
+        sessions[0]["title"]
+            .as_str()
+            .is_some_and(|title| title.contains("newer question")),
+        "{all}"
+    );
+    assert!(sessions[0]["id"].as_str().unwrap().starts_with("ses_v1_"));
+
+    let since = frame(&["--since", "2026-08-12T00:00:00Z"]);
+    let kept = since["data"]["sessions"].as_array().expect("sessions");
+    assert_eq!(kept.len(), 1, "{since}");
+    assert_eq!(kept[0]["id"], sessions[0]["id"]);
+
+    let other_provider = frame(&["--provider", "codex"]);
+    assert_eq!(
+        other_provider["data"]["sessions"].as_array().map(Vec::len),
+        Some(0),
+        "{other_provider}"
+    );
+
+    let first_page = frame(&["--max-items", "1"]);
+    assert_eq!(first_page["data"]["sessions"][0]["id"], sessions[0]["id"]);
+    assert_eq!(first_page["page"]["has_more"], true, "{first_page}");
+    let cursor = first_page["page"]["next_cursor"]
+        .as_str()
+        .expect("next cursor")
+        .to_string();
+    let second_page = frame(&["--max-items", "1", "--cursor", &cursor]);
+    assert_eq!(second_page["data"]["sessions"][0]["id"], sessions[1]["id"]);
+    assert_eq!(second_page["page"]["has_more"], false, "{second_page}");
+}
+
+#[test]
 fn claude_transcript_with_many_bad_lines_is_still_indexed() {
     let sb = Sandbox::new();
     let db = sb.dir.path().join("claude-bad-lines.db");

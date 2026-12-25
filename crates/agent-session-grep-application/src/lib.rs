@@ -48,6 +48,10 @@ pub const SORT_SCORE_DESC: &str = "score_desc";
 pub const RESULT_SET_ALL: &str = "all";
 /// Cursor 结果集判别器：`list_sessions` 仅会话实体。
 pub const RESULT_SET_SESSIONS_ONLY: &str = "sessions_only";
+/// Cursor result set of the session summary list.
+pub const RESULT_SET_SESSION_SUMMARIES: &str = "session_summaries";
+/// Cursor sort scheme of the session summary list: last activity, newest first.
+pub const SORT_LAST_ACTIVITY_DESC: &str = "last_activity_desc";
 
 /// `resume_available` 恒序列化进 searchHit 的字节开销（`, "resume_available":false`）。
 const RESUME_AVAILABLE_FIELD_BYTES: usize = 24;
@@ -186,6 +190,14 @@ pub enum AppRequest {
         /// 保持作用在过滤后的集合上。
         sessions_only: bool,
     },
+    /// Sessions by last activity (newest first) with title, provider, repo, working
+    /// directory, first/last timestamp and message count; filtered in the store, paged.
+    SessionSummaries {
+        filters: SearchFilters,
+        limit: usize,
+        cursor: Option<String>,
+        budget: ResponseBudget,
+    },
     /// 会话上下文装配：按策略选取分支，返回消息链与证据区间（CONTRACT §1-2）。
     Context {
         session_id: StableId,
@@ -226,6 +238,20 @@ impl ContextLevel {
             Self::Sessions => "sessions",
         }
     }
+}
+
+/// One row of the session list. Every field except `id` is `None` when it is unknown
+/// (no activity projection row yet, no title, no repo identity, no resume claim).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionSummary {
+    pub id: String,
+    pub provider: Option<String>,
+    pub title: Option<String>,
+    pub repo: Option<String>,
+    pub working_directory: Option<String>,
+    pub first_timestamp: Option<String>,
+    pub last_timestamp: Option<String>,
+    pub message_count: Option<u64>,
 }
 
 /// One placement-aware context response item.
@@ -334,6 +360,13 @@ pub enum AppResponse {
         /// 标题），普通 `list` 全为 `None`。标题字节与 peek 一样计入
         /// `max_response_bytes` 字节闸。
         titles: Vec<Option<String>>,
+        next_cursor: Option<String>,
+        generation: u64,
+        truncation: Truncation,
+    },
+    /// One page of [`SessionSummary`] in last-activity order.
+    SessionSummaries {
+        sessions: Vec<SessionSummary>,
         next_cursor: Option<String>,
         generation: u64,
         truncation: Truncation,
@@ -2243,6 +2276,12 @@ impl<C: CatalogStore + ContextGraphStore, S: SearchIndex, R: ResumeClaimsStore, 
                     truncation,
                 })
             }
+            AppRequest::SessionSummaries {
+                filters,
+                limit,
+                cursor: token,
+                budget,
+            } => self.handle_session_summaries(&filters, limit, token.as_deref(), &budget),
             AppRequest::Context {
                 session_id,
                 policy,
@@ -2591,6 +2630,94 @@ impl<C: CatalogStore + ContextGraphStore, S: SearchIndex, R: ResumeClaimsStore, 
             hint,
             truncation,
             generation,
+        })
+    }
+
+    fn handle_session_summaries(
+        &self,
+        filters: &SearchFilters,
+        limit: usize,
+        token: Option<&str>,
+        budget: &ResponseBudget,
+    ) -> Result<AppResponse, AppError> {
+        if limit == 0 {
+            return Err(DomainError::InvalidRequest("limit must be > 0".into()).into());
+        }
+        budget.validate().map_err(AppError::from)?;
+        let generation = self.catalog.active_generation()?;
+        let mut providers: Vec<&str> = filters.providers.iter().map(|p| p.as_str()).collect();
+        providers.sort_unstable();
+        let instant = |value: Option<SearchInstant>| {
+            value.map_or_else(String::new, |v| {
+                format!("{}.{}", v.unix_seconds, v.nanosecond)
+            })
+        };
+        let query_digest = cursor::digest_query(&format!(
+            "providers={};since={};until={};repo={}",
+            providers.join(","),
+            instant(filters.since),
+            instant(filters.until),
+            filters.repo.as_deref().unwrap_or("")
+        ));
+        let offset = self.resolve_offset(
+            token,
+            generation,
+            &query_digest,
+            SORT_LAST_ACTIVITY_DESC,
+            Some(RESULT_SET_SESSION_SUMMARIES),
+        )?;
+        let page = limit.min(budget.max_items);
+        let offset_rows = usize::try_from(offset).unwrap_or(usize::MAX);
+        let mut rows = self.catalog.list_session_activity(
+            filters,
+            offset_rows.min(MAX_FETCH_WINDOW as usize),
+            page.saturating_add(1),
+        )?;
+        let more_after_page = rows.len() > page;
+        rows.truncate(page);
+        let ids: Vec<StableId> = rows.iter().map(|row| row.session_id.clone()).collect();
+        let titles = self.catalog.session_titles(&ids)?;
+        let repos = self.catalog.session_repo_slugs(&ids)?;
+        let resume = self.resume.resume_of(&ids)?;
+        let summaries: Vec<SessionSummary> = rows
+            .into_iter()
+            .zip(titles)
+            .zip(repos)
+            .zip(resume)
+            .map(|(((row, title), repo), resume)| SessionSummary {
+                id: row.session_id.as_str().to_string(),
+                provider: row.provider_id.or(resume.provider_id),
+                title,
+                repo,
+                working_directory: resume.original_working_directory,
+                first_timestamp: row.first_timestamp,
+                last_timestamp: row.last_timestamp,
+                message_count: row.message_count,
+            })
+            .collect();
+        let fetched = summaries.len();
+        let net_bytes = budget
+            .max_response_bytes
+            .saturating_sub(ENVELOPE_RESERVE_BYTES);
+        let (summaries, truncation, _) =
+            budget::clamp_items(summaries, page, net_bytes, |summary| {
+                serde_json::to_string(summary).map_or(0, |json| json.len() + 1)
+            });
+        let consumed = offset + summaries.len() as u64;
+        let has_more = !summaries.is_empty() && (more_after_page || summaries.len() < fetched);
+        let next_cursor = self.issue_cursor(
+            has_more,
+            generation,
+            &query_digest,
+            SORT_LAST_ACTIVITY_DESC,
+            Some(RESULT_SET_SESSION_SUMMARIES),
+            consumed,
+        );
+        Ok(AppResponse::SessionSummaries {
+            sessions: summaries,
+            next_cursor,
+            generation,
+            truncation,
         })
     }
 

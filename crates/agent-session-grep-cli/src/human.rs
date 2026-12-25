@@ -38,6 +38,11 @@ pub fn render_success(command: &str, outcome: Outcome, data: &Value, page: &Page
             push_footer(&mut lines, outcome, data, page);
             lines
         }
+        "sessions" => {
+            let mut lines = render_sessions(data);
+            push_footer(&mut lines, outcome, data, page);
+            lines
+        }
         "context" => {
             let mut lines = render_context(data);
             push_footer(&mut lines, outcome, data, page);
@@ -472,6 +477,46 @@ fn render_list(data: &Value) -> Vec<String> {
             .map(|payload| preview(payload, LIST_PREVIEW_CHARS))
             .unwrap_or_else(|| "?".into());
         lines.push(format!("  {id}  {payload}"));
+    }
+    lines
+}
+
+/// `sessions`: one line per session, newest activity first. Unknown fields show a dash.
+fn render_sessions(data: &Value) -> Vec<String> {
+    let sessions = data
+        .get("sessions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if sessions.is_empty() {
+        return vec!["no sessions".into()];
+    }
+    let text = |session: &Value, key: &str| {
+        session
+            .get(key)
+            .and_then(Value::as_str)
+            .map(sanitize)
+            .unwrap_or_else(|| "-".into())
+    };
+    let mut lines = vec![format!(
+        "{} sessions (generation {})",
+        sessions.len(),
+        number_text(data, "generation")
+    )];
+    for session in sessions {
+        let count = session
+            .get("message_count")
+            .and_then(Value::as_u64)
+            .map_or_else(|| "-".to_string(), |count| count.to_string());
+        lines.push(format!(
+            "  {}  {}  {}  {} msgs  {}  {}",
+            text(session, "last_timestamp"),
+            text(session, "provider"),
+            text(session, "id"),
+            count,
+            text(session, "repo"),
+            text(session, "title"),
+        ));
     }
     lines
 }
