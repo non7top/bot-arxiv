@@ -16,8 +16,11 @@ pub enum StreamingSupport {
     BoundedWholeSource,
 }
 
-/// Maximum one-line/record allocation for streaming text adapters (8 MiB).
-pub const STREAM_RECORD_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum one-line/record allocation for streaming text adapters (128 MiB).
+///
+/// A record over this size is skipped with a diagnostic naming its size. One record is held
+/// about three times while it is read, decoded and parsed.
+pub const STREAM_RECORD_MAX_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum complete JSON-family (JSON array / JSONL fallback) or Markdown
 /// source accepted by whole-document adapters (32 MiB).
 pub const JSON_FAMILY_MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;

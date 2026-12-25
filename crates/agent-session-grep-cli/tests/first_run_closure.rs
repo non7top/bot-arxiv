@@ -390,8 +390,8 @@ fn sync_skips_an_oversized_record_and_indexes_the_records_around_it() {
             r#"{{"type":"user","uuid":"{uuid}","parentUuid":null,"sessionId":"22222222-2222-4222-8222-222222222222","timestamp":"2026-08-14T01:00:00.000Z","cwd":"C:/dev/first-run","message":{{"role":"user","content":"{text}"}}}}"#
         )
     };
-    // One record just over the 8 MiB line limit, between two normal ones.
-    let huge = "a".repeat(8 * 1024 * 1024 + 1024);
+    // One record just over the record limit, between two normal ones.
+    let huge = "a".repeat(agent_session_grep_ports::STREAM_RECORD_MAX_BYTES as usize + 1024);
     let body = format!(
         "{}\n{}\n{}\n",
         record("11111111-1111-4111-8111-111111111111", "beforeneedle"),
