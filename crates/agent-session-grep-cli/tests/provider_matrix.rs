@@ -1012,7 +1012,7 @@ fn readme_format_is_whole_source(format: &str) -> Option<bool> {
     if lowered.contains("sqlite") || lowered.contains("vscdb") {
         return Some(true);
     }
-    if lowered.contains("jsonl") {
+    if lowered.contains("jsonl") || lowered.contains("streamed") {
         return Some(false);
     }
     if lowered.contains("markdown") || lowered.contains("json") {
@@ -1057,7 +1057,7 @@ fn readme_provider_format_column_matches_manifest_source_consumption() {
         let manifest = adapter.manifest();
         let expects_whole_source = match manifest.streaming_support {
             StreamingSupport::BoundedWholeSource => true,
-            StreamingSupport::RecordStream => false,
+            StreamingSupport::RecordStream | StreamingSupport::ElementStream => false,
         };
 
         // provider_id 去掉分隔符后必须是某个 README 展示名的前缀或相等

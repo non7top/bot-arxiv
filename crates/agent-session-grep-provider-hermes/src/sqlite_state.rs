@@ -1226,7 +1226,12 @@ mod tests {
         // JSON probe; JSON bytes are rejected by the SQLite probe (above). No
         // single byte stream satisfies both claims.
         assert!(probe(&db_bytes).is_ok());
-        assert!(super::super::probe_session_json(&db_bytes).is_err());
+        assert!(
+            super::super::probe_session_json(&agent_session_grep_ports::SliceSource::new(
+                &db_bytes
+            ))
+            .is_err()
+        );
         // And the explicit ambiguity guard still refuses a hypothetical
         // double-claim instead of picking one.
         assert!(matches!(
