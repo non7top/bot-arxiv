@@ -60,12 +60,12 @@ ratatui.workspace = true
 crossterm.workspace = true
 # 平台 CSPRNG(serve 会话 token 生成;getrandom 已在 lock 图中,经 tempfile dev-dep)
 getrandom = "0.4"
-
-[dev-dependencies]
-# default-features = false 与 adapters-sqlite 保持一致,避免 test 图的特性
-# 统一把 cache/ffi-sqlite-wasm-rs 重新拉回来。
+# Antigravity conversation titles are read from a private copy of its summaries database.
+# default-features = false matches adapters-sqlite, so the feature set stays unified.
 rusqlite = { version = "0.41.0", default-features = false, features = ["bundled"] }
 tempfile = "3"
+
+[dev-dependencies]
 # provider_matrix 的 capability↔adapter 漂移测试需要全字段捕获 sink
 # (emit_activity 观测),与各 provider golden 测试同一份脚手架。
 agent-session-grep-testkit = { path = "../agent-session-grep-testkit" }

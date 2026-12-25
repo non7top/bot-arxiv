@@ -2,11 +2,14 @@
 //!
 //! The transcript carries neither the conversation id nor the workspace. The id is the
 //! `brain/<uuid>` directory name; the workspace is recorded per prompt, keyed by that id, in
-//! the shared `history.jsonl` that sits next to `brain/`.
+//! the shared `history.jsonl` that sits next to `brain/`. The title is in
+//! `conversation_summaries.db`, also next to `brain/`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use agent_session_grep_ports::{MetadataResolution, ProviderSessionObservation};
 
@@ -69,6 +72,77 @@ fn workspaces_in_history(history: &Path, conversation_id: &str) -> BTreeSet<Stri
         }
     }
     found
+}
+
+/// A summaries database larger than this is skipped, not partially read.
+const SUMMARIES_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+type TitleMap = Arc<HashMap<String, String>>;
+/// (database length, modified time, WAL length) -> titles read at that state.
+type TitleCache = HashMap<PathBuf, ((u64, Option<SystemTime>, u64), TitleMap)>;
+
+fn title_cache() -> &'static Mutex<TitleCache> {
+    static CACHE: OnceLock<Mutex<TitleCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Non-empty conversation titles of `conversation_summaries.db`, read from a private copy of the
+/// database and its WAL so the provider's files are never opened for writing.
+fn load_titles(db: &Path) -> Option<HashMap<String, String>> {
+    let work = tempfile::tempdir().ok()?;
+    let copy = work.path().join("summaries.db");
+    std::fs::copy(db, &copy).ok()?;
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    if wal.is_file() {
+        std::fs::copy(&wal, work.path().join("summaries.db-wal")).ok()?;
+    }
+    let connection = rusqlite::Connection::open_with_flags(
+        &copy,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let mut statement = connection
+        .prepare("SELECT conversation_id, title FROM conversation_summaries")
+        .ok()?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .ok()?;
+    let mut titles = HashMap::new();
+    for (id, title) in rows.flatten() {
+        let title = title.trim();
+        if !title.is_empty() {
+            titles.insert(id, title.to_string());
+        }
+    }
+    Some(titles)
+}
+
+fn summary_titles(root: &Path) -> Option<TitleMap> {
+    let db = root.join("conversation_summaries.db");
+    let meta = std::fs::metadata(&db).ok()?;
+    if !meta.is_file() || meta.len() > SUMMARIES_MAX_BYTES {
+        return None;
+    }
+    let wal_len = std::fs::metadata(format!("{}-wal", db.display())).map_or(0, |m| m.len());
+    let state = (meta.len(), meta.modified().ok(), wal_len);
+    let mut cache = title_cache().lock().ok()?;
+    if let Some((cached_state, titles)) = cache.get(&db)
+        && *cached_state == state
+    {
+        return Some(titles.clone());
+    }
+    let titles = Arc::new(load_titles(&db)?);
+    cache.insert(db, (state, titles.clone()));
+    Some(titles)
+}
+
+/// Title Antigravity gave the conversation of a transcript, from `conversation_summaries.db`
+/// next to `brain/`. The transcripts carry no title.
+pub(crate) fn title(source_path: &Path) -> Option<String> {
+    let (root, conversation_id) = locate(source_path)?;
+    summary_titles(&root)?.get(&conversation_id).cloned()
 }
 
 /// Resume observation for a transcript under `~/.gemini/antigravity-cli/brain/<uuid>/`, or
@@ -152,6 +226,69 @@ mod tests {
             MetadataResolution::Ambiguous
         );
         assert!(!observation.pair_observed);
+    }
+
+    fn summaries(dir: &Path, wal: bool) -> rusqlite::Connection {
+        let connection =
+            rusqlite::Connection::open(dir.join("antigravity-cli/conversation_summaries.db"))
+                .expect("open summaries");
+        if wal {
+            connection
+                .pragma_update(None, "journal_mode", "wal")
+                .expect("wal");
+        }
+        connection
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT NOT NULL DEFAULT '', preview TEXT NOT NULL DEFAULT '');",
+            )
+            .expect("create table");
+        connection
+    }
+
+    fn set_title(connection: &rusqlite::Connection, id: &str, title: &str) {
+        connection
+            .execute(
+                "INSERT INTO conversation_summaries (conversation_id, title) VALUES (?1, ?2)",
+                (id, title),
+            )
+            .expect("insert");
+    }
+
+    #[test]
+    fn title_comes_from_the_summaries_of_the_matching_conversation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transcript = layout(dir.path());
+        let connection = summaries(dir.path(), false);
+        set_title(&connection, OTHER, "Other title");
+        set_title(&connection, ID, "  Fix the widget parser  ");
+        assert_eq!(title(&transcript).as_deref(), Some("Fix the widget parser"));
+    }
+
+    #[test]
+    fn empty_title_or_missing_database_gives_no_title() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transcript = layout(dir.path());
+        assert_eq!(title(&transcript), None);
+        let connection = summaries(dir.path(), false);
+        set_title(&connection, ID, "   ");
+        assert_eq!(title(&transcript), None);
+    }
+
+    #[test]
+    fn title_still_in_the_wal_is_read_and_a_changed_database_is_reloaded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let transcript = layout(dir.path());
+        let connection = summaries(dir.path(), true);
+        set_title(&connection, ID, "First");
+        // The connection stays open, so the row is in the -wal file, not the main file.
+        assert_eq!(title(&transcript).as_deref(), Some("First"));
+        connection
+            .execute(
+                "UPDATE conversation_summaries SET title = 'Second, longer'",
+                [],
+            )
+            .expect("update");
+        assert_eq!(title(&transcript).as_deref(), Some("Second, longer"));
     }
 
     #[test]

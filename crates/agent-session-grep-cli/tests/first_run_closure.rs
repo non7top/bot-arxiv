@@ -378,6 +378,53 @@ fn human_search_shows_antigravity_workspace_and_prompt_title() {
 }
 
 #[test]
+fn antigravity_summary_title_names_the_session() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("agy-title.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let id = "11111111-2222-4333-8444-555555555555";
+    let root = sb.home.join(".gemini").join("antigravity-cli");
+    let logs = root
+        .join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs).expect("create antigravity logs dir");
+    let transcript = logs.join("transcript.jsonl");
+    let step = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-08-14T01:00:00Z","content":"refactor the widget parser"}"#;
+    std::fs::write(&transcript, format!("{step}\n")).expect("write transcript");
+    let summaries =
+        rusqlite::Connection::open(root.join("conversation_summaries.db")).expect("open summaries");
+    summaries
+        .execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT NOT NULL DEFAULT '');
+             INSERT INTO conversation_summaries VALUES ('11111111-2222-4333-8444-555555555555', 'Widget parser cleanup');",
+        )
+        .expect("fill summaries");
+    drop(summaries);
+
+    let synced = sb.run(&[
+        "--db",
+        &db_s,
+        "--robot",
+        "sync",
+        &transcript.to_string_lossy(),
+    ]);
+    assert!(
+        synced.status.success(),
+        "stdout={} stderr={}",
+        stdout(&synced),
+        stderr(&synced)
+    );
+    let out = sb.run(&["--db", &db_s, "search", "widget"]);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Widget pars"), "{text}");
+    assert!(!text.contains("refactor th"), "{text}");
+}
+
+#[test]
 fn claude_queued_prompt_is_searchable_once_and_custom_title_names_the_session() {
     let sb = Sandbox::new();
     let db = sb.dir.path().join("claude-queue.db");

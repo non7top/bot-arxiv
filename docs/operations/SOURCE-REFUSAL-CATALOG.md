@@ -63,7 +63,16 @@ Antigravity stores that discovery does not read at all (the only registered root
 
 | ID | Case | Target | Status |
 |----|------|--------|--------|
-| R16 | The stores above are not indexed | Read each of them. One session identity (the conversation id) joins them. Facts are deduplicated by (conversation id, step index) for steps, and by (conversation id, timestamp, text) for prompts. Reference order for a step: `transcript_full`, then `transcript`, then reassembled chunks, then the native database. Metadata (title, workspace) comes from the summaries database and `history.jsonl`. | open |
+| R16 | The stores above are not indexed | Read each of them. One session identity (the conversation id) joins them. Facts are deduplicated by (conversation id, step index) for steps, and by (conversation id, timestamp, text) for prompts. Reference order for a step: `transcript_full`, then `transcript`, then reassembled chunks, then the native database. Metadata (title, workspace) comes from the summaries database and `history.jsonl`. | partly fixed (issue 12): the session title comes from the summaries database and the workspace from `history.jsonl`; the native databases, the prompts of `history.jsonl` and `messages/*.json` are still not indexed |
+
+Native database, what is known and what is open (counts from one machine, no content looked at):
+147 conversation databases hold 110,932 rows in `steps`. The columns are `idx`, `step_type`,
+`status`, `has_subtrajectory`, `metadata`, `error_details`, `permissions`, `task_details`,
+`render_info`, `step_payload` (blobs) and `step_format`. Other tables are `gen_metadata`,
+`executor_metadata`, `trajectory_meta` and `trajectory_metadata_blob`. No `.proto` schema is
+available, so decoding means either walking the protobuf wire format without a schema and keeping
+the string fields, or waiting for a documented format. That decision, and how `step_type` maps to
+the roles of the exported logs, needs its own design note before code.
 
 Duplicate rule: no source is skipped because another one probably covers it. Every
 source is read. An entry counts as a duplicate of the reference entry (same session, same
