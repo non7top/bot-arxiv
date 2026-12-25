@@ -1,0 +1,18 @@
+name: lint
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+
+permissions:
+  contents: read
+
+jobs:
+  actions-lint:
+    uses: non7top/gh-workflows/.github/workflows/actions-lint.yml@0ddd21ae7997d2a755728ea30187bd4aba1b3c6b # main
