@@ -425,6 +425,80 @@ fn antigravity_summary_title_names_the_session() {
 }
 
 #[test]
+fn antigravity_discover_indexes_prompt_history_without_duplicating_transcripts() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("agy-history.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let id = "11111111-2222-4333-8444-555555555555";
+    let root = sb.home.join(".gemini").join("antigravity-cli");
+    let logs = root
+        .join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs).expect("create antigravity logs dir");
+    let step = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-08-14T01:00:00Z","content":"refactor the widget parser"}"#;
+    std::fs::write(logs.join("transcript.jsonl"), format!("{step}\n")).expect("write transcript");
+    let history = [
+        format!(
+            r#"{{"display":"refactor the widget parser","timestamp":1786669200000,"workspace":"/w/demo","conversationId":"{id}"}}"#
+        ),
+        format!(
+            r#"{{"display":"/zebra-command","timestamp":1786669260000,"workspace":"/w/demo","conversationId":"{id}","type":"slash_command"}}"#
+        ),
+        r#"{"display":"orphan-prompt-quokka","timestamp":1786669320000,"workspace":"/w/elsewhere"}"#
+            .to_string(),
+    ];
+    std::fs::write(
+        root.join("history.jsonl"),
+        format!("{}\n", history.join("\n")),
+    )
+    .expect("write history");
+
+    for _ in 0..2 {
+        let synced = sb.run(&["--db", &db_s, "--robot", "sync", "--discover"]);
+        assert!(
+            synced.status.success(),
+            "stdout={} stderr={}",
+            stdout(&synced),
+            stderr(&synced)
+        );
+    }
+
+    let count = |term: &str| -> usize {
+        let out = sb.run(&["--db", &db_s, "--robot", "search", term]);
+        assert!(out.status.success(), "stderr={}", stderr(&out));
+        let frame: serde_json::Value =
+            serde_json::from_str(stdout(&out).lines().next().expect("search output"))
+                .expect("search json");
+        frame["data"]["hits"].as_array().map_or(0, Vec::len)
+    };
+    assert_eq!(count("zebra"), 1, "slash command comes from history");
+    assert_eq!(
+        count("quokka"),
+        1,
+        "prompt without a conversation comes from history"
+    );
+    assert_eq!(
+        count("widget"),
+        1,
+        "a prompt the transcript holds is not indexed twice"
+    );
+
+    let conn = rusqlite::Connection::open(&db).expect("open db");
+    let sessions: i64 = conn
+        .query_row("SELECT COUNT(*) FROM session_activity", [], |row| {
+            row.get(0)
+        })
+        .expect("count sessions");
+    assert_eq!(
+        sessions, 3,
+        "the conversation plus one history session per workspace"
+    );
+}
+
+#[test]
 fn context_of_a_session_with_a_broken_line_succeeds_with_a_warning() {
     let sb = Sandbox::new();
     let db = sb.dir.path().join("broken-line.db");

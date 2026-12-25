@@ -51,8 +51,9 @@ exists and is not read at all. The layout may change, for example to chunks only
 | R14 | `transcript.jsonl` and `transcript_full.jsonl` of one session are indexed as two sources | repro: one session with about 188 messages gave 380 catalog entries and 376 placements, so every message is stored twice | read every source of a session; `transcript_full` is the reference; entries from any other source are compared with the reference entry of the same step index and dropped when they duplicate it (see the duplicate rule below) | fixed (issue 10) |
 | R15 | Chunk-only sessions (main file absent) | chunk files are individually unparsable, so such a session yields nothing, or nothing useful after a blanket skip | always reassemble chunks in numeric order into one stream and read it like any other source; it becomes the reference when `transcript_full` is absent | fixed (issue 11): each chunk directory is one source; a gap in the numbering ends the line so records on either side never fuse |
 
-Antigravity stores that discovery does not read at all (the only registered root is
-`.gemini/antigravity-cli/brain`, `*.jsonl`, in `PROVIDER_DISCOVERY_ROOTS`):
+Antigravity stores that discovery does not read at all (the registered root is
+`.gemini/antigravity-cli`, `*.jsonl`, in `PROVIDER_DISCOVERY_ROOTS`; only the transcripts and `history.jsonl` are
+read):
 
 | Store | What it holds (checked on one machine) | Use |
 |-------|----------------------------------------|-----|
@@ -63,7 +64,7 @@ Antigravity stores that discovery does not read at all (the only registered root
 
 | ID | Case | Target | Status |
 |----|------|--------|--------|
-| R16 | The stores above are not indexed | Read each of them. One session identity (the conversation id) joins them. Facts are deduplicated by (conversation id, step index) for steps, and by (conversation id, timestamp, text) for prompts. Reference order for a step: `transcript_full`, then `transcript`, then reassembled chunks, then the native database. Metadata (title, workspace) comes from the summaries database and `history.jsonl`. | partly fixed (issue 12): the session title comes from the summaries database and the workspace from `history.jsonl`; the native databases, the prompts of `history.jsonl` and `messages/*.json` are still not indexed |
+| R16 | The stores above are not indexed | Read each of them. One session identity (the conversation id) joins them. Facts are deduplicated by (conversation id, step index) for steps, and by (conversation id, timestamp, text) for prompts. Reference order for a step: `transcript_full`, then `transcript`, then reassembled chunks, then the native database. Metadata (title, workspace) comes from the summaries database and `history.jsonl`. | partly fixed (issue 12): the session title comes from the summaries database and the workspace from `history.jsonl`; the slash commands, shell commands and conversation-less prompts of `history.jsonl` are indexed (ADR-0012); the native databases and `messages/*.json` are still not indexed |
 
 Native database, what is known and what is open (counts from one machine, no content looked at):
 147 conversation databases hold 110,932 rows in `steps`. The columns are `idx`, `step_type`,

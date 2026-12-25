@@ -562,7 +562,7 @@ impl ProviderCapabilityMatrix {
                     provider_id: "antigravity".into(),
                     variant_id: "antigravity/transcript-jsonl-v1".into(),
                     maturity: ProviderMaturity::Experimental,
-                    // `PROVIDER_DISCOVERY_ROOTS` 注册 `~/.gemini/antigravity-cli/brain`（JSONL 源）。
+                    // `PROVIDER_DISCOVERY_ROOTS` registers `~/.gemini/antigravity-cli` (JSONL sources: transcripts under `brain/` and `history.jsonl`).
                     discover: CapabilityLevel::Native,
                     probe: CapabilityLevel::Native,
                     parse: CapabilityLevel::Native,

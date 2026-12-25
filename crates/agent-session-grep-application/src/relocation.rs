@@ -207,6 +207,15 @@ fn fold_chunk_directory<T: AsRef<str>>(provider_id: &str, components: &mut Vec<T
     }
 }
 
+/// `antigravity-cli/history.jsonl` is its own installation root: its parent directory also holds
+/// the per-conversation transcripts, whose roots must not fall inside another installation.
+fn is_antigravity_prompt_history<T: AsRef<str>>(provider_id: &str, components: &[T]) -> bool {
+    provider_id == "antigravity"
+        && components.len() >= 2
+        && components[components.len() - 1].as_ref() == "history.jsonl"
+        && components[components.len() - 2].as_ref() == "antigravity-cli"
+}
+
 fn installation_marker(provider_id: &str) -> &'static str {
     match provider_id {
         "claude-code" => ".claude",
@@ -264,6 +273,9 @@ pub fn installation_root(path: &str, provider_id: &str) -> PortResult<String> {
         return Err(invalid("installation root requires a source path"));
     }
     fold_chunk_directory(provider_id, &mut path.components);
+    if is_antigravity_prompt_history(provider_id, &path.components) {
+        return Ok(path.locator(false));
+    }
     let marker = installation_marker(provider_id);
     let end = path
         .components
@@ -980,6 +992,29 @@ mod tests {
             assert_eq!(installation_root(source, provider).unwrap(), expected);
         }
         assert!(installation_root("/", "codex").is_err());
+    }
+
+    #[test]
+    fn antigravity_prompt_history_is_its_own_installation_root() {
+        let history = "/Data/antigravity-cli/history.jsonl";
+        let transcript = "/Data/antigravity-cli/brain/id/.system_generated/logs/transcript.jsonl";
+        assert_eq!(installation_root(history, "antigravity").unwrap(), history);
+        assert!(
+            !path_is_within(
+                transcript,
+                &installation_root(history, "antigravity").unwrap()
+            )
+            .unwrap()
+        );
+        // Any other history.jsonl, or another provider's, keeps the parent rule.
+        assert_eq!(
+            installation_root("/Data/other/history.jsonl", "antigravity").unwrap(),
+            "/Data/other"
+        );
+        assert_eq!(
+            installation_root(history, "cursor").unwrap(),
+            "/Data/antigravity-cli"
+        );
     }
 
     #[test]
