@@ -20,6 +20,11 @@ on:
 permissions:
   contents: read
 
+# Runs queue, so a second run sees the assets of the first and skips.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -34,10 +39,10 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
           fetch-depth: 0
 
-      # Empty output (a main push that did not cut a release) skips every job below.
+      # Empty output (nothing to publish: the newest release already has assets) skips every job below.
       - name: Find the release tag
         id: find
         shell: bash
@@ -45,10 +50,11 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           case "$EVENT_NAME" in
-            workflow_run) tag="$(git tag --points-at HEAD | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)" ;;
+            workflow_run) tag="$(bash scripts/release/find-release-tag.sh)" ;;
             workflow_dispatch) tag="$DISPATCH_TAG" ;;
             *) tag="$REF_NAME" ;;
           esac
