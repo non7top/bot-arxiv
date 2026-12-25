@@ -110,7 +110,7 @@ ProbeResult
   (`ElementStream`, bounded by `max_record_size`, no total cap); a truncated or damaged
   document keeps its complete leading elements. Whole-document formats (Markdown /
   SQLite) cannot be streamed and use an explicit, tested `max_source_size` limit
-  (32 MiB for Markdown, 128 MiB for SQLite). The manifest fields
+  (32 MiB for Markdown, 1 GiB for SQLite). The manifest fields
   `streaming_support` / `max_source_size` / `max_record_size` declare this honestly:
   nothing claims streaming while reading the whole source.
 - 快照读取（`agent-session-grep-adapters-sqlite::source_fs`）的 capture / verify

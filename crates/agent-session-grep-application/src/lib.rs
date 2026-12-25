@@ -7265,6 +7265,7 @@ mod tests {
                 Ok(agent_session_grep_ports::ParseReport {
                     committed: 2,
                     skipped: 3,
+                    truncated_fields: 0,
                     diagnostics: vec!["record 3 skipped".into(), "unknown field seen".into()],
                     session_native_id: Some("native-sess-1".into()),
                     session_title: None,

@@ -1147,6 +1147,9 @@ pub struct ParseReport {
     pub committed: usize,
     /// 可恢复地跳过的记录数（source 标记 incomplete，仍可提交）。
     pub skipped: usize,
+    /// Records the provider's own export had already cut a field of (a source fact, not a
+    /// limit of ours). Only providers whose format marks this report it; others leave 0.
+    pub truncated_fields: usize,
     /// 诊断信息（跳过原因、未知字段计数等）。
     pub diagnostics: Vec<String>,
     /// provider 报告的 durable 会话 native id（如 Claude Code 的 `sessionId`、
@@ -1863,7 +1866,7 @@ pub mod manifest;
 
 pub use manifest::{
     AdapterManifest, JSON_FAMILY_MAX_SOURCE_BYTES, SQLITE_MAX_SOURCE_BYTES,
-    STREAM_RECORD_MAX_BYTES, StreamingSupport, manifest_for,
+    STREAM_RECORD_MAX_BYTES, StreamingSupport, manifest_for, sqlite_scratch_dir,
 };
 
 #[cfg(test)]
