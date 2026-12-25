@@ -6394,6 +6394,59 @@ fn whole_source_updates_become_visible_after_rewrite() {
         );
     }
 }
+/// A truncated single-document JSON source keeps its complete leading records, and one
+/// above the old 32 MiB cap is read whole instead of being refused.
+#[test]
+fn damaged_and_oversized_single_document_json_is_indexed_by_sync() {
+    let (dir, db) = temp_db("single-document-json");
+
+    let cut = dir.path().join("api_conversation_history.json");
+    std::fs::write(
+        &cut,
+        r#"[{"role":"user","content":"keepcutalpha"},{"role":"assistant","content":"keepcutbeta"},{"role":"user","content":"lostcutgamma"#,
+    )
+    .expect("write truncated cline source");
+    let cut_path = cut.to_string_lossy().into_owned();
+    let out = run(&db, &["sync", &cut_path]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert_eq!(
+        parse_first_line(&out)["data"]["committed"].as_u64(),
+        Some(2),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&run(&db, &["search", "keepcutbeta"])).contains("msg_v1_"));
+    assert!(!stdout(&run(&db, &["search", "lostcutgamma"])).contains("msg_v1_"));
+
+    let filler = "x".repeat(1024 * 1024);
+    let messages: Vec<String> = (0..34)
+        .map(|i| {
+            let marker = if i == 33 { "bigdoctail" } else { "bigdocbody" };
+            format!(r#"{{"role":"user","content":"{marker} {filler}"}}"#)
+        })
+        .collect();
+    let big = dir.path().join("session_big.json");
+    std::fs::write(
+        &big,
+        format!(
+            r#"{{"session_id":"sess-big","messages":[{}]}}"#,
+            messages.join(",")
+        ),
+    )
+    .expect("write oversized hermes source");
+    assert!(std::fs::metadata(&big).expect("stat").len() > 32 * 1024 * 1024);
+    let big_path = big.to_string_lossy().into_owned();
+    let out = run(&db, &["sync", &big_path]);
+    assert!(out.status.success(), "{}", stdout(&out));
+    assert_eq!(
+        parse_first_line(&out)["data"]["committed"].as_u64(),
+        Some(34),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&run(&db, &["search", "bigdoctail"])).contains("msg_v1_"));
+}
+
 fn pi_fixture(text: &str) -> String {
     // Pi 的 session JSONL：`type:"session"` 头行携带身份，`type:"message"` 携带
     // 嵌套 `message.role`（见 provider-pi 的 golden `basic.jsonl`）。
