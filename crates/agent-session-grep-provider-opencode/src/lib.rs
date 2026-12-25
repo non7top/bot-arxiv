@@ -321,7 +321,7 @@ impl TempDb {
 /// Writes bytes to a temp file, opens with SQLITE_OPEN_READONLY + busy_timeout,
 /// and returns a [`TempDb`] that deletes the temp copy once it goes out of scope.
 fn open_readonly_from_bytes(bytes: &[u8]) -> Result<TempDb, String> {
-    let temp_dir = std::env::temp_dir();
+    let temp_dir = agent_session_grep_ports::sqlite_scratch_dir();
     let temp_path = temp_dir.join(format!("asg-opencode-{}.db", temp_file_suffix()));
     let guard = TempDbGuard { path: temp_path };
     let mut file = std::fs::File::create(&guard.path).map_err(|e| e.to_string())?;

@@ -100,7 +100,7 @@ impl ProviderAdapter for OpenHermesAdapter {
                 "state.db tool calls decode both documented shapes but every call/result association is non-authoritative: no call id is synthesized, no parent edge and no tool activity is emitted",
                 "state.db rows/cells/tool calls are bounded (4_096 sessions, 250_000 messages, 8 MiB per cell, 64 MiB per database, 32 tool calls per message, 200_000 per database); exceeding a bound fails the source instead of truncating it",
                 "session JSON is read one message at a time with no total size cap; a truncated or damaged document indexes its complete leading messages and reports the rest in a diagnostic",
-                "a state.db is buffered whole under a 32 MiB ceiling, so a larger one is refused with a size error before parsing; the adapter's own 128 MiB snapshot cap only applies to direct byte callers",
+                "the production whole-source ceiling for a state.db stays 32 MiB, so a larger one is rejected by the selection layer before this adapter runs; the adapter's own 1 GiB snapshot cap only applies to direct byte callers",
                 "discovery still registers only `~/.hermes/sessions`: state.db sources are ingested by explicit path until a multi-root discovery table exists",
             ],
         )

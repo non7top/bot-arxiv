@@ -97,5 +97,5 @@ tools: search_sessions / get_session_context / get_session_resume / get_message 
 ## 11. SQLite 源与只读目录
 
 - 读取命令只读打开已有当前 schema 的目录，不创建数据库、不执行迁移；旧 schema 返回 `schema_incompatible`，迁移必须通过持 writer lease 的显式写路径。
-- OpenCode/Cursor 活库以只读事务下的 Backup 捕获逻辑快照（上限 128 MiB），包含已提交 WAL；不得写入或 checkpoint 用户源库。源路径保留为 locator，指纹采用 `sqlite:<BLAKE3>`。
+- OpenCode/Cursor live databases are captured as a logical snapshot through a Backup under a read-only transaction (limit 1 GiB), including committed WAL frames; the user's source database is never written or checkpointed. The source path stays the locator and the fingerprint is `sqlite:<BLAKE3>`.
 - 一份源可携带多个消息级 Session observation 和独立 resume claims；无 native ID 的 source-local key 不得冒充可恢复的 provider ID。解析版本 2 强制重新解析旧扫描；历史有效 `ses_v1` 派生规则保持不变。

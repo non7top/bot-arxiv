@@ -547,7 +547,7 @@ fn open_readonly_from_bytes(bytes: &[u8]) -> Result<TempDb, String> {
 /// `File::create` would truncate the other's copy mid-parse.
 fn temp_db_path(tag: &str) -> std::path::PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    std::env::temp_dir().join(format!(
+    agent_session_grep_ports::sqlite_scratch_dir().join(format!(
         "asg-cursor-{}-{}-{tag}.db",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
