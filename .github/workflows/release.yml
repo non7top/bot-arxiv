@@ -70,6 +70,7 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       source_commit: ${{ steps.release.outputs.source_commit }}
       source_date_epoch: ${{ steps.release.outputs.source_date_epoch }}
+      is_stable: ${{ steps.release.outputs.is_stable }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -105,6 +106,8 @@ jobs:
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "source_commit=$sourceCommit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "source_date_epoch=$sourceDateEpoch" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $isStable = if ($version -match '^[0-9]+\.[0-9]+\.[0-9]+$') { 'true' } else { 'false' }
+          "is_stable=$isStable" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Generate locked metadata and validate manifest versions
         shell: pwsh
@@ -372,3 +375,55 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw 'GitHub Release asset publication failed'
           }
+
+  # Serves the .deb through a flat apt repository on GitHub Pages (source:
+  # the apt-repo branch). Every file in it, InRelease and Packages included,
+  # gets a keyless apt-cosign bundle that apt-cosign-method verifies on the
+  # client. Plain X.Y.Z releases only.
+  apt-repo:
+    name: publish the signed apt repository
+    if: github.event_name != 'workflow_dispatch' && needs.prepare.outputs.is_stable == 'true'
+    needs: [prepare, publish]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Download complete release bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: agent-session-grep-${{ needs.prepare.outputs.tag }}-unsigned
+          path: dist
+
+      - name: Build the .deb from the released archive
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_DATE_EPOCH: ${{ needs.prepare.outputs.source_date_epoch }}
+        run: |
+          set -euo pipefail
+          scripts/release/build-deb.sh \
+            "dist/agent-session-grep-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+            "$VERSION" apt-input
+
+      - name: Fetch and verify apt-cosign-sign
+        id: apt-cosign
+        uses: non7top/apt-cosign/.github/actions/fetch-apt-cosign-sign@3dbe796e1ba2b730aef344e2785e73ca39f5f9d3 # v0.9.1
+        with:
+          version: "0.9.1"
+          github-token: ${{ github.token }}
+
+      - name: Stage, sign and publish the apt repository
+        uses: non7top/apt-cosign/.github/actions/publish-apt-repo@3dbe796e1ba2b730aef344e2785e73ca39f5f9d3 # v0.9.1
+        with:
+          dist-dir: apt-input
+          sign-bin: ${{ steps.apt-cosign.outputs.bin-path }}
+          origin: agent-session-grep
+          description: "agent-session-grep apt repository (sigstore-verified, no GPG signature)"
+          commit-message: "apt-repo: ${{ needs.prepare.outputs.tag }}"
+          github-token: ${{ github.token }}

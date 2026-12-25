@@ -110,6 +110,40 @@ Every release file also has a keyless `.cosign.bundle` (`cosign verify-blob
 --bundle <file>.cosign.bundle` with this repository's `release.yml` identity),
 and `SHA256SUMS` lists the checksums.
 
+### mise
+
+```
+mise use -g github:non7top/bot-arxiv
+```
+
+mise picks the Linux archive, checks its GitHub attestation and puts
+`agent-session-grep` on the PATH (the `asg` alias is not in the archive; use
+`alias asg=agent-session-grep`). If autodetection ever picks the wrong asset,
+pin it in `mise.toml`:
+
+```toml
+[tools."github:non7top/bot-arxiv"]
+version = "latest"
+asset_pattern = "agent-session-grep-*-x86_64-unknown-linux-gnu.tar.gz"
+```
+
+### apt (Debian and Ubuntu, amd64)
+
+Each stable release publishes a flat apt repository on GitHub Pages. Every
+file in it has a keyless sigstore bundle that the
+[apt-cosign](https://github.com/non7top/apt-cosign) method verifies, so apt's
+own GPG check is switched off for this source. Install apt-cosign first (see
+its README), then:
+
+```
+echo 'deb [trusted=yes] sigstore+https://non7top.github.io/bot-arxiv/ ./' | sudo tee /etc/apt/sources.list.d/agent-session-grep.list
+sudo apt update
+sudo apt install agent-session-grep
+```
+
+The package installs `agent-session-grep` and the `asg` alias and needs glibc
+2.35 or newer (Ubuntu 22.04 and later).
+
 ## Providers
 
 Currently implemented (14/16 planned; 2 deferred — no transcript evidence):
