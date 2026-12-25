@@ -15,6 +15,8 @@ real YAML parse for local runs.
 from __future__ import annotations
 
 import re
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -240,7 +242,54 @@ class WorkflowContractTests(unittest.TestCase):
         text = read_workflow("release.yml")
         self.assertIn("workflow_run:\n    workflows: [release-please]", text)
         self.assertEqual(text.count("if: needs.tag.outputs.tag != ''"), 2)
-        self.assertIn("github.event.workflow_run.head_sha", text)
+        self.assertIn("scripts/release/find-release-tag.sh", text)
+        # The reported head_sha is not always the release commit, so the tag
+        # job must not depend on it.
+        self.assertNotIn("workflow_run.head_sha", text)
+
+    def _find_release_tag(self, tags: list[str], gh_output: str, gh_status: int) -> tuple[int, str]:
+        script = ROOT / "scripts" / "release" / "find-release-tag.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            bindir = Path(tmp) / "bin"
+            repo.mkdir()
+            bindir.mkdir()
+            shim = bindir / "gh"
+            shim.write_text(f"#!/bin/sh\necho '{gh_output}'\nexit {gh_status}\n")
+            shim.chmod(0o755)
+            env = {
+                "PATH": f"{bindir}:/usr/bin:/bin",
+                "HOME": tmp,
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "GIT_CONFIG_SYSTEM": "/dev/null",
+            }
+            def git(*args: str) -> None:
+                subprocess.run(["git", *args], cwd=repo, env=env, check=True, capture_output=True)
+            git("init", "-q")
+            git("-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                "commit", "-q", "--allow-empty", "-m", "c")
+            for tag in tags:
+                git("tag", tag)
+            done = subprocess.run(
+                ["bash", str(script)], cwd=repo, env=env, capture_output=True, text=True
+            )
+            return done.returncode, done.stdout.strip()
+
+    def test_find_release_tag_picks_the_newest_tag_whose_release_has_no_assets(self) -> None:
+        tags = ["v0.1.0", "v0.2.0", "v0.10.0", "v1.0.0-rc.1", "not-a-version"]
+        self.assertEqual(self._find_release_tag(tags, "0", 0), (0, "v0.10.0"))
+        self.assertEqual(self._find_release_tag(tags, "3", 0), (0, ""))
+        self.assertEqual(self._find_release_tag([], "0", 0), (0, ""))
+
+    def test_find_release_tag_treats_a_missing_release_as_unpublished_and_fails_on_other_errors(
+        self,
+    ) -> None:
+        self.assertEqual(
+            self._find_release_tag(["v0.1.0"], "release not found", 1), (0, "v0.1.0")
+        )
+        code, out = self._find_release_tag(["v0.1.0"], "HTTP 502", 1)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, "")
 
     def test_apt_repo_job_publishes_only_stable_releases_after_the_release(self) -> None:
         text = read_workflow("release.yml")
