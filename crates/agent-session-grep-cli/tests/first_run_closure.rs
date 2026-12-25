@@ -444,6 +444,63 @@ fn claude_queued_prompt_is_searchable_once_and_custom_title_names_the_session() 
 }
 
 #[test]
+fn claude_tool_call_input_is_searchable_and_shown_in_full() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("claude-tool-input.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let project = sb.home.join(".claude").join("projects").join("demo");
+    std::fs::create_dir_all(&project).expect("create claude project root");
+    let sid = "22222222-2222-4222-8222-222222222222";
+    let call_uuid = "44444444-4444-4444-8444-444444444444";
+    // Both strings are far past the 512 characters the one-line summary keeps.
+    let command = format!("echo start {} endcommandneedle", "c".repeat(2500));
+    let content = format!("fn main() {{}} // {} endfileneedle", "f".repeat(3000));
+    let call = serde_json::json!({
+        "type": "assistant",
+        "uuid": call_uuid,
+        "parentUuid": null,
+        "sessionId": sid,
+        "timestamp": "2026-08-14T01:00:00.000Z",
+        "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": command}},
+            {"type": "tool_use", "id": "toolu_2", "name": "Write", "input": {"file_path": "a.rs", "content": content}}
+        ]}
+    });
+    let transcript = project.join(format!("{sid}.jsonl"));
+    std::fs::write(&transcript, format!("{call}\n")).expect("write transcript");
+
+    let synced = sb.run(&[
+        "--db",
+        &db_s,
+        "--robot",
+        "sync",
+        &transcript.to_string_lossy(),
+    ]);
+    assert!(
+        synced.status.success(),
+        "stdout={} stderr={}",
+        stdout(&synced),
+        stderr(&synced)
+    );
+
+    for needle in ["endcommandneedle", "endfileneedle"] {
+        let out = sb.run(&["--db", &db_s, "search", needle]);
+        assert!(out.status.success(), "stderr={}", stderr(&out));
+        assert!(
+            stdout(&out).contains("msg_v1_"),
+            "{needle}: {}",
+            stdout(&out)
+        );
+    }
+    let shown = sb.run(&["--db", &db_s, "show", &format!("msg_v1_{call_uuid}")]);
+    assert!(shown.status.success(), "stderr={}", stderr(&shown));
+    let text = stdout(&shown);
+    assert!(text.contains("endcommandneedle"), "{text}");
+    assert!(text.contains("endfileneedle"), "{text}");
+}
+
+#[test]
 fn antigravity_transcript_and_transcript_full_index_each_step_once() {
     let sb = Sandbox::new();
     let db = sb.dir.path().join("agy-dup.db");

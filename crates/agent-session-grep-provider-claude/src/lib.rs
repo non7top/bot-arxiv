@@ -34,13 +34,11 @@ const USAGE_KEY_OUTPUT: &str = "output_tokens";
 const USAGE_KEY_CACHE_READ: &str = "cache_read_input_tokens";
 const USAGE_KEY_CACHE_WRITE: &str = "cache_creation_input_tokens";
 
-/// `tool_use` 摘要在可检索正文里的渲染形状（设计 R7）：`名字(target)`，
-/// 无 target 时只有名字。两个包裹符与 target 上限集中在此。
+/// First line of a `tool_use` block's text: `name(target)`, or just the name without a target.
 const TOOL_SUMMARY_OPEN: char = '(';
 const TOOL_SUMMARY_CLOSE: char = ')';
-/// 摘要里 target 的字符上限：与 ports 的
-/// [`TOOL_ACTIVITY_TARGET_MAX_CHARS`] 同值，因此正文里看到的 target 与
-/// `tool_activities` 表里存的逐字一致（同一常量，无第二个数字可漂移）。
+/// Target limit of that first line, the same constant as `tool_activities` uses, so the target
+/// shown in the text equals the stored one. The rest of the input follows on later lines, uncut.
 const TOOL_SUMMARY_TARGET_MAX_CHARS: usize = TOOL_ACTIVITY_TARGET_MAX_CHARS;
 
 // Adapted from claude-historian-mcp/src/parser.ts:74-92 (MIT): inspect cheap
@@ -420,25 +418,15 @@ impl RawBlock {
         }
     }
 
-    /// `tool_use` block 的可检索摘要（设计 R7）：`名字(target)`，取不到 target
-    /// 时只有名字。非 `tool_use` block、或名字为空的不透明调用 → `None`。
+    /// Searchable text of a `tool_use` block: the one-line summary `name(target)` (just the
+    /// name when no target is found), then every string in the input, so the whole call is
+    /// searchable. `None` for other blocks and for opaque calls without a name.
     ///
-    /// **为什么要进正文**：Claude Code 把工具调用记在 assistant 消息的
-    /// `content[]` 里，而这类 block 没有 `text` 字段。真实语料普查（本机 25 个
-    /// 最近 transcript）：4226 条 assistant 消息里 2610 条（62%）**没有任何非空
-    /// text block**——它们的 canonical 正文因此为空串，进了 catalog 与 FTS 却一
-    /// 个词都匹配不到（`capability_parse_claim_matches_real_parse_on_own_golden`
-    /// 明确把"空正文却计入 committed"判为不诚实，只是 golden 里没有这一类，守卫
-    /// 抓不到）。把调用渲染成摘要后，"我当时用什么工具动了哪个文件"才可检索。
-    ///
-    /// **边界（THREAT-MODEL：Catalog 不在索引期改写原文）**：改写的是 canonical
-    /// **投影**，不是原文——catalog payload 仍保留 provider 原始记录全文，
-    /// source span 仍指向源记录字节，两者都不因本规则改变。投影只使用 provider
-    /// 逐字记录的事实（`name` 原样、target 走 R1 优先级链），模板固定、无语义
-    /// 推断，因此同一字节输入永远得到同一正文（determinism）。
-    ///
-    /// 借鉴 cc-switch `session_manager/providers/utils.rs::extract_text_from_item`
-    /// （MIT）的思想：工具调用渲染成人读摘要并入正文；实现为本项目自有代码。
+    /// A tool call has no `text` field, so without this projection most assistant messages
+    /// (62% in a local census) would be empty in the catalog and the search index. Only facts
+    /// the provider recorded are used, in a fixed template, so one input always gives one text.
+    /// Idea borrowed from cc-switch `session_manager/providers/utils.rs::extract_text_from_item`
+    /// (MIT); the implementation is this project's own.
     fn tool_use_summary(&self) -> Option<String> {
         if self.kind != "tool_use" {
             return None;
@@ -457,10 +445,41 @@ impl RawBlock {
                     .take(TOOL_SUMMARY_TARGET_MAX_CHARS)
                     .collect::<String>()
             });
-        Some(match target {
+        let mut text = match &target {
             Some(target) => format!("{name}{TOOL_SUMMARY_OPEN}{target}{TOOL_SUMMARY_CLOSE}"),
             None => name.to_string(),
-        })
+        };
+        if let Some(input) = &self.input {
+            let mut strings = Vec::new();
+            collect_input_strings(input, &mut strings);
+            for value in strings {
+                // The summary already shows an untruncated target.
+                if target.as_deref() == Some(value.trim()) {
+                    continue;
+                }
+                text.push('\n');
+                text.push_str(value);
+            }
+        }
+        Some(text)
+    }
+}
+
+/// Every non-blank string in a tool input, depth first in the input's own key order.
+fn collect_input_strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(text) if !text.trim().is_empty() => out.push(text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_input_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for field in fields.values() {
+                collect_input_strings(field, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1769,11 +1788,11 @@ mod tests {
         let cases = [
             (
                 serde_json::json!({"type": "tool_use", "name": "Edit", "input": {"file_path": "a.rs", "old_string": "x"}}),
-                "Edit(a.rs)",
+                "Edit(a.rs)\nx",
             ),
             (
                 serde_json::json!({"type": "tool_use", "name": "Grep", "input": {"pattern": "fn main", "output_mode": "content"}}),
-                "Grep(fn main)",
+                "Grep(fn main)\ncontent",
             ),
             (
                 serde_json::json!({"type": "tool_use", "name": "WebFetch", "input": {"url": "https://example.test/doc"}}),
@@ -1817,14 +1836,35 @@ mod tests {
     }
 
     #[test]
-    fn parse_tool_use_summary_bounds_the_target() {
-        // 长命令按 ports 的存储上限截断（同一常量），正文不被单条工具参数淹没。
+    fn parse_tool_use_summary_cuts_the_target_but_keeps_the_whole_input() {
         let long_command = "x".repeat(TOOL_SUMMARY_TARGET_MAX_CHARS + 200);
         let text = parse_single_content(serde_json::json!([
             {"type": "tool_use", "name": "Bash", "input": {"command": long_command}}
         ]));
         let expected_target = "x".repeat(TOOL_SUMMARY_TARGET_MAX_CHARS);
-        assert_eq!(text, format!("Bash({expected_target})"));
+        assert_eq!(text, format!("Bash({expected_target})\n{long_command}"));
+    }
+
+    #[test]
+    fn parse_tool_use_keeps_every_string_of_the_input_once() {
+        let block = serde_json::json!([
+            {"type": "tool_use", "name": "MultiEdit", "input": {
+                "file_path": "a.rs",
+                "edits": [
+                    {"old_string": "first old", "new_string": "first new"},
+                    {"old_string": "second old", "replace_all": true, "new_string": "  "}
+                ],
+                "note": ""
+            }}
+        ]);
+        let text = parse_single_content(block.clone());
+        let lines: Vec<&str> = text.lines().collect();
+        // The target field is not repeated; blank strings, numbers and booleans add nothing.
+        assert_eq!(lines[0], "MultiEdit(a.rs)");
+        let mut rest = lines[1..].to_vec();
+        rest.sort_unstable();
+        assert_eq!(rest, vec!["first new", "first old", "second old"], "{text}");
+        assert_eq!(text, parse_single_content(block), "one input, one text");
     }
 
     #[test]
