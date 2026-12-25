@@ -24,8 +24,24 @@ pub const STREAM_RECORD_MAX_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum complete JSON-family (JSON array / JSONL fallback) or Markdown
 /// source accepted by whole-document adapters (32 MiB).
 pub const JSON_FAMILY_MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
-/// Maximum SQLite source copied through the bounded whole-source path (128 MiB).
-pub const SQLITE_MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum SQLite source copied through the bounded whole-source path (1 GiB).
+pub const SQLITE_MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Directory for temporary copies of SQLite sources.
+///
+/// `TMPDIR` wins when set; otherwise `/var/tmp` (disk-backed) where it is writable, because
+/// the default `/tmp` is often RAM-backed and a copy of a large database would fill memory.
+pub fn sqlite_scratch_dir() -> std::path::PathBuf {
+    let var_tmp = std::path::Path::new("/var/tmp");
+    if cfg!(unix) && std::env::var_os("TMPDIR").is_none() && var_tmp.is_dir() {
+        let probe = var_tmp.join(format!("asg-probe-{}", std::process::id()));
+        if std::fs::File::create(&probe).is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return var_tmp.to_path_buf();
+        }
+    }
+    std::env::temp_dir()
+}
 
 /// Machine-readable metadata for one implemented provider adapter.
 ///
@@ -270,5 +286,10 @@ mod tests {
         let round_trip: AdapterManifest =
             serde_json::from_value(json).expect("manifest must deserialize");
         assert_eq!(round_trip, manifest);
+    }
+
+    #[test]
+    fn sqlite_scratch_dir_is_an_existing_directory() {
+        assert!(sqlite_scratch_dir().is_dir());
     }
 }

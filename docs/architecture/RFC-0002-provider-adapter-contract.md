@@ -107,7 +107,7 @@ ProbeResult
   128 MiB), independent of file size. A record over the bound is skipped with a
   diagnostic instead of refusing the file. Whole-document formats (JSON array /
   Markdown / SQLite) cannot be streamed and use an explicit, tested `max_source_size`
-  limit (32 MiB for the JSON family, 128 MiB for SQLite). The manifest fields
+  limit (32 MiB for the JSON family, 1 GiB for SQLite). The manifest fields
   `streaming_support` / `max_source_size` / `max_record_size` declare this honestly:
   nothing claims streaming while reading the whole source.
 - 快照读取（`agent-session-grep-adapters-sqlite::source_fs`）的 capture / verify
