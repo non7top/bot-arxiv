@@ -7140,6 +7140,7 @@ mod tests {
                     skipped: 3,
                     diagnostics: vec!["record 3 skipped".into(), "unknown field seen".into()],
                     session_native_id: Some("native-sess-1".into()),
+                    session_title: None,
                     session_observation: Default::default(),
                 })
             }

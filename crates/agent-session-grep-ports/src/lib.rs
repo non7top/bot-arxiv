@@ -1079,6 +1079,9 @@ pub struct ParseReport {
     /// Codex `session_meta` 的 `session_id`）。`None` 表示 provider 未提供，
     /// 由上层回退 Reconstructed 派生——绝不臆造。
     pub session_native_id: Option<String>,
+    /// Title the user gave the session (Claude `custom-title`). Applies to the report-level
+    /// session; the store prefers it over a title derived from the first prompt.
+    pub session_title: Option<String>,
     /// Provider-native Resume Metadata 观察（ADR-0009）：native id 之外的
     /// `provider_session_id` 与 `original_working_directory` 同源关联、
     /// 显式可空、歧义 fail closed。旧 adapter 未填充时保持全 Missing。

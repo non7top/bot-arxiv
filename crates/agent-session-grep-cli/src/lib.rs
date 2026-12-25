@@ -3459,6 +3459,7 @@ fn stage_with_source(
                     skipped: 0,
                     diagnostics: Vec::new(),
                     session_native_id: None,
+                    session_title: None,
                     session_observation: ProviderSessionObservation::default(),
                 },
                 session_native_id: None,
@@ -4536,12 +4537,17 @@ fn staged_to_source_with_provider_namespace(
     let document_wire = document_id.as_str().to_string();
     entries.reserve(session_members.len() + 1);
     for (session_id, member_ids, _) in session_members.values() {
-        let session_payload = serde_json::json!({
+        let mut session_payload = serde_json::json!({
             "documents": [document_wire],
             "document": document_wire,
             "messages": member_ids,
-        })
-        .to_string();
+        });
+        if session_id == &fallback_session_id
+            && let Some(title) = staged.report.session_title.as_deref()
+        {
+            session_payload["title"] = serde_json::json!(title);
+        }
+        let session_payload = session_payload.to_string();
         entries.push((
             session_id.clone(),
             session_payload.into_bytes(),
@@ -5669,6 +5675,7 @@ mod tests {
                     vec!["synthetic skipped record".into()]
                 },
                 session_native_id: Some(session_native_id.into()),
+                session_title: None,
                 session_observation: ProviderSessionObservation::default(),
             },
         }
