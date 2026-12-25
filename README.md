@@ -99,6 +99,17 @@ semantic backend (Candle + multilingual-e5-small) exists behind the
 See [Install and upgrade](docs/operations/INSTALL-AND-UPGRADE.md) for custom
 prefixes, persistent PATH setup, upgrades, and safe uninstall.
 
+Release archives (Linux x86_64 for now) are attested and signed by the release
+workflow. Verify a download with:
+
+```
+gh attestation verify agent-session-grep-<tag>-x86_64-unknown-linux-gnu.tar.gz --repo non7top/bot-arxiv
+```
+
+Every release file also has a keyless `.cosign.bundle` (`cosign verify-blob
+--bundle <file>.cosign.bundle` with this repository's `release.yml` identity),
+and `SHA256SUMS` lists the checksums.
+
 ## Providers
 
 Currently implemented (14/16 planned; 2 deferred — no transcript evidence):
