@@ -1,6 +1,14 @@
 # ADR-0011: Session list and transcript browser
 
-Status: accepted
+> Governance record
+>
+> - decision_id: ADR-0011
+> - title: Session list and transcript browser
+> - status: **Accepted (2026-12-24)**
+> - owner: repository owner
+> - evidence_path: `crates/agent-session-grep-adapters-sqlite/src/lib.rs` (`session_activity`, schema v20);
+>   `crates/agent-session-grep-cli/src/serve.rs` (`/api/sessions`);
+>   `crates/agent-session-grep-cli/tests/first_run_closure.rs`
 
 ## Context
 
