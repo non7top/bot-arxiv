@@ -31,6 +31,15 @@ use agent_session_grep_ports::{
 /// Variant id surfaced in probe results.
 const VARIANT_ID: &str = "antigravity/transcript-jsonl-v1";
 
+/// Additive variant for `history.jsonl`, the prompt history next to `brain/`.
+///
+/// Each line is a prompt the user typed: `display` (text), `timestamp` (Unix milliseconds),
+/// `workspace`, and `conversationId` plus an optional `type` (`slash_command`, `shell`).
+/// Prompts that start a conversation are also steps of its transcript, so only the records a
+/// transcript cannot hold are indexed: slash commands, shell commands and prompts without a
+/// conversation.
+pub const HISTORY_VARIANT_ID: &str = "antigravity/history-jsonl-v1";
+
 /// Number of non-blank lines to sample during probe (bounded, RFC-0002 §7).
 const SAMPLE_LINE_LIMIT: usize = 50;
 
@@ -78,6 +87,50 @@ struct StepRecord {
     /// Only a string is read (error steps also carry other shapes).
     #[serde(default)]
     error: Option<serde_json::Value>,
+}
+
+/// One line of `history.jsonl`.
+#[derive(serde::Deserialize)]
+struct HistoryRecord {
+    #[serde(default)]
+    display: Option<String>,
+    /// Unix milliseconds.
+    #[serde(default)]
+    timestamp: Option<i64>,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default, rename = "conversationId")]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    r#type: Option<String>,
+}
+
+impl HistoryRecord {
+    /// The conversation the prompt belongs to; blank counts as none.
+    fn conversation(&self) -> Option<&str> {
+        self.conversation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+
+    /// True for a record the transcripts cannot contain (see [`HISTORY_VARIANT_ID`]).
+    fn is_supplementary(&self) -> bool {
+        matches!(self.r#type.as_deref(), Some("slash_command" | "shell"))
+            || self.conversation().is_none()
+    }
+}
+
+/// True when a JSON value has the shape of a `history.jsonl` line: text and a numeric time,
+/// and none of the step fields.
+fn looks_like_history_record(value: &serde_json::Value) -> bool {
+    value.get("step_index").is_none()
+        && value
+            .get("display")
+            .is_some_and(serde_json::Value::is_string)
+        && value
+            .get("timestamp")
+            .is_some_and(serde_json::Value::is_number)
 }
 
 impl StepRecord {
@@ -147,6 +200,7 @@ impl ProviderAdapter for AntigravityAdapter {
                 "session identity lives in the brain/<uuid> directory name, not in the transcript file; session_native_id is left unset",
                 "tool activity is not emitted as activities (they cannot anchor to a message); tool calls are part of the message text",
                 "system steps other than SYSTEM_MESSAGE and ERROR_MESSAGE (checkpoints, history dumps, rules, ephemeral messages) are not indexed",
+                "the additive `antigravity/history-jsonl-v1` variant reads `history.jsonl` and indexes only prompts a transcript cannot hold (slash commands, shell commands, prompts without a conversation); the capability row above still advertises only the transcript variant",
             ],
         )
     }
@@ -179,11 +233,15 @@ impl ProviderAdapter for AntigravityAdapter {
         let mut json_lines = 0usize;
         let mut step_records = 0usize;
         let mut source_records = 0usize;
+        let mut history_records = 0usize;
 
         for &(line_no, line) in &sample {
             match serde_json::from_str::<serde_json::Value>(line) {
                 Ok(v) => {
                     json_lines += 1;
+                    if looks_like_history_record(&v) {
+                        history_records += 1;
+                    }
                     if v.get("step_index").is_some() {
                         step_records += 1;
                         if v.get("source").is_some() {
@@ -209,6 +267,27 @@ impl ProviderAdapter for AntigravityAdapter {
         // `step_index` is the Antigravity discriminator: refuse without it so
         // plain JSONL never competes with other adapters (RFC-0002 §3).
         if step_records == 0 {
+            if history_records > 0 {
+                matched.push(format!(
+                    "{history_records} records carry display + timestamp (prompt history)"
+                ));
+                // A bare {display, timestamp} shape is not unique to Antigravity: it is
+                // confirmed only together with the conversation and workspace keys.
+                let confidence = if history_records == json_lines
+                    && sample.iter().any(|(_, line)| {
+                        line.contains("\"conversationId\"") || line.contains("\"workspace\"")
+                    }) {
+                    Confidence::Confirmed
+                } else {
+                    Confidence::Low
+                };
+                return Ok(ProbeResult {
+                    variant_id: HISTORY_VARIANT_ID.to_string(),
+                    confidence,
+                    matched_evidence: matched,
+                    unmatched_evidence: unmatched,
+                });
+            }
             return Err(ProviderError::AmbiguousVariant(
                 "no antigravity step_index records found in sampled lines".into(),
             ));
@@ -259,6 +338,9 @@ impl ProviderAdapter for AntigravityAdapter {
         let mut seq: u32 = 0;
         // Steps that are not indexed, by `source/type`.
         let mut left_out: std::collections::BTreeMap<String, u64> = Default::default();
+        // Decided by the first line that parses as JSON: a prompt-history file or a transcript.
+        let mut history_mode: Option<bool> = None;
+        let mut history_in_transcripts = 0u64;
 
         while let Some(line) = lines.next_record()? {
             // BoundedLineReader already stripped \n/\r and the first-line BOM; spans
@@ -276,6 +358,72 @@ impl ProviderAdapter for AntigravityAdapter {
                     "line {}: invalid UTF-8 replaced with U+FFFD",
                     line_no + 1
                 ));
+            }
+
+            if history_mode.is_none()
+                && let Ok(value) = serde_json::from_str::<serde_json::Value>(parse_line)
+            {
+                history_mode = Some(looks_like_history_record(&value));
+            }
+            if history_mode == Some(true) {
+                let rec: HistoryRecord = match serde_json::from_str(parse_line) {
+                    Ok(rec) => rec,
+                    Err(e) => {
+                        report.skipped += 1;
+                        report
+                            .diagnostics
+                            .push(format!("line {}: invalid JSON, skipped ({e})", line_no + 1));
+                        continue;
+                    }
+                };
+                let text = rec.display.as_deref().unwrap_or("");
+                let Some(timestamp_ms) = rec.timestamp else {
+                    report.skipped += 1;
+                    report.diagnostics.push(format!(
+                        "line {}: history record without a timestamp, skipped",
+                        line_no + 1
+                    ));
+                    continue;
+                };
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if !rec.is_supplementary() {
+                    history_in_transcripts += 1;
+                    continue;
+                }
+                let conversation = rec.conversation();
+                let workspace = rec.workspace.as_deref().unwrap_or("");
+                // One session per workspace, never a conversation's own session: a
+                // conversation's session id is scoped by its transcript's directory, which
+                // this file does not know. The caller adds no resume claim for this variant.
+                let session_native = format!("prompt-history:{workspace}");
+                let identity = agent_session_grep_ports::ProviderSessionIdentity {
+                    source_key: session_native.clone(),
+                    observation: agent_session_grep_ports::ProviderSessionObservation {
+                        provider_session_id: agent_session_grep_ports::MetadataResolution::Resolved(
+                            session_native,
+                        ),
+                        ..Default::default()
+                    },
+                };
+                let native_id = prompt_local_id(conversation, timestamp_ms, text);
+                let stamp = rfc3339_from_millis(timestamp_ms);
+                sink.emit_message(MessageEvent {
+                    session: Some(&identity),
+                    seq,
+                    native_id: &native_id,
+                    parent_native_id: None,
+                    role: "user",
+                    text,
+                    timestamp: stamp.as_deref(),
+                    is_sidechain: false,
+                    span: Some((start, end)),
+                })
+                .map_err(|e| ProviderError::StructuralFatal(e.to_string()))?;
+                seq += 1;
+                report.committed += 1;
+                continue;
             }
 
             let rec: StepRecord = match serde_json::from_str(parse_line) {
@@ -351,6 +499,16 @@ impl ProviderAdapter for AntigravityAdapter {
                 .push(format!("steps not indexed: {}", counts.join(", ")));
         }
 
+        if history_mode == Some(true) {
+            if history_in_transcripts > 0 {
+                report.diagnostics.push(format!(
+                    "{history_in_transcripts} prompts of conversations are not indexed here: their transcripts hold them"
+                ));
+            }
+            lines.report_oversized(&mut report);
+            return Ok(report);
+        }
+
         // The transcript has no session id field; identity lives in the
         // `brain/<uuid>` directory name, invisible to the byte-stream
         // contract. Left unset rather than fabricated.
@@ -393,6 +551,49 @@ fn step_local_id(step_index: u64, role: &str, created_at: Option<&str>, text: &s
     }
     let digest = hasher.finalize().to_hex();
     format!("step{step_index}-{}", &digest.as_str()[..16])
+}
+
+/// Conversation-scoped id of a history prompt: equal for the same (conversation, time, text), so
+/// a prompt listed twice, or again after the file grows, is one message.
+fn prompt_local_id(conversation: Option<&str>, timestamp_ms: i64, text: &str) -> String {
+    let digest = blake3::hash(text.as_bytes()).to_hex();
+    format!(
+        "antigravity:{}:prompt-{timestamp_ms}-{}",
+        conversation.unwrap_or("-"),
+        &digest.as_str()[..16]
+    )
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` for Unix milliseconds; `None` outside years 0000-9999.
+fn rfc3339_from_millis(millis: i64) -> Option<String> {
+    let seconds = millis.div_euclid(1000);
+    let milli = millis.rem_euclid(1000);
+    let days = seconds.div_euclid(86_400);
+    let second_of_day = seconds.rem_euclid(86_400);
+    // Civil date from days since 1970-01-01 (proleptic Gregorian).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{milli:03}Z",
+        second_of_day / 3600,
+        second_of_day % 3600 / 60,
+        second_of_day % 60
+    ))
 }
 
 /// Minimal RFC-3339 shape check for `created_at`:
@@ -489,6 +690,159 @@ mod tests {
             ));
             Ok(())
         }
+    }
+
+    /// Synthetic `history.jsonl` (never real user data): a prompt that is also a transcript step,
+    /// a slash command, a shell command (twice), a prompt without a conversation, a blank one.
+    fn history_fixture() -> String {
+        let conversation = "11111111-2222-4333-8444-555555555555";
+        [
+            format!(
+                r#"{{"display":"plain prompt","timestamp":1786492800000,"workspace":"/work/demo","conversationId":"{conversation}"}}"#
+            ),
+            format!(
+                r#"{{"display":"/resume","timestamp":1786492801000,"workspace":"/work/demo","conversationId":"{conversation}","type":"slash_command"}}"#
+            ),
+            format!(
+                r#"{{"display":"ls -la","timestamp":1786492802123,"workspace":"/work/demo","conversationId":"{conversation}","type":"shell"}}"#
+            ),
+            format!(
+                r#"{{"display":"ls -la","timestamp":1786492802123,"workspace":"/work/demo","conversationId":"{conversation}","type":"shell"}}"#
+            ),
+            r#"{"display":"typed before a conversation","timestamp":1786492803000,"workspace":"/work/other"}"#.to_string(),
+            format!(
+                r#"{{"display":"  ","timestamp":1786492804000,"workspace":"/work/demo","conversationId":"{conversation}","type":"slash_command"}}"#
+            ),
+        ]
+        .join("\n")
+            + "\n"
+    }
+
+    /// (native id, session key, session native id, text, timestamp)
+    type HistoryEvent = (String, String, Option<String>, String, Option<String>);
+
+    struct HistorySink {
+        events: Vec<HistoryEvent>,
+    }
+    impl CanonicalEventSink for HistorySink {
+        fn emit_message(
+            &mut self,
+            e: MessageEvent<'_>,
+        ) -> agent_session_grep_ports::PortResult<()> {
+            let session = e.session.expect("history prompts carry a session");
+            let native = match &session.observation.provider_session_id {
+                agent_session_grep_ports::MetadataResolution::Resolved(id) => Some(id.clone()),
+                _ => None,
+            };
+            self.events.push((
+                e.native_id.to_string(),
+                session.source_key.clone(),
+                native,
+                e.text.to_string(),
+                e.timestamp.map(str::to_string),
+            ));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn probe_recognises_prompt_history_as_its_own_variant() {
+        let adapter = AntigravityAdapter::new();
+        let result = adapter.probe(history_fixture().as_bytes()).unwrap();
+        assert_eq!(result.variant_id, HISTORY_VARIANT_ID);
+        assert_eq!(result.confidence, Confidence::Confirmed);
+    }
+
+    #[test]
+    fn probe_does_not_confirm_a_bare_display_and_timestamp_shape() {
+        let adapter = AntigravityAdapter::new();
+        let result = adapter
+            .probe(b"{\"display\":\"x\",\"timestamp\":1}\n")
+            .unwrap();
+        assert_eq!(result.confidence, Confidence::Low);
+    }
+
+    #[test]
+    fn history_indexes_only_what_a_transcript_cannot_hold() {
+        let adapter = AntigravityAdapter::new();
+        let mut sink = HistorySink { events: Vec::new() };
+        let report = adapter
+            .parse(history_fixture().as_bytes(), &mut sink)
+            .unwrap();
+        let texts: Vec<&str> = sink.events.iter().map(|e| e.3.as_str()).collect();
+        // The plain prompt of a conversation is a transcript step; the blank one has no text.
+        assert_eq!(
+            texts,
+            vec!["/resume", "ls -la", "ls -la", "typed before a conversation"]
+        );
+        assert_eq!(report.committed, 4);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.starts_with("1 prompts of conversations are not indexed here")),
+            "{:?}",
+            report.diagnostics
+        );
+        // The same (conversation, time, text) is the same message.
+        assert_eq!(sink.events[1].0, sink.events[2].0);
+        assert_ne!(sink.events[0].0, sink.events[1].0);
+        assert!(
+            sink.events[0].0.starts_with(
+                "antigravity:11111111-2222-4333-8444-555555555555:prompt-1786492801000-"
+            )
+        );
+        // Prompts join the history session of their workspace, whatever their conversation.
+        assert_eq!(
+            sink.events[0].2.as_deref(),
+            Some("prompt-history:/work/demo")
+        );
+        // Same for a prompt without a conversation.
+        assert_eq!(
+            sink.events[3].2.as_deref(),
+            Some("prompt-history:/work/other")
+        );
+        assert!(sink.events[3].0.starts_with("antigravity:-:prompt-"));
+        assert_eq!(
+            sink.events[0].4.as_deref(),
+            Some("2026-08-12T00:00:01.000Z")
+        );
+        assert_eq!(
+            sink.events[1].4.as_deref(),
+            Some("2026-08-12T00:00:02.123Z")
+        );
+    }
+
+    #[test]
+    fn history_line_without_a_timestamp_is_skipped_and_counted() {
+        let adapter = AntigravityAdapter::new();
+        let mut sink = HistorySink { events: Vec::new() };
+        let fixture = "{\"display\":\"a\",\"timestamp\":1,\"workspace\":\"w\"}\n\
+                       {\"display\":\"b\",\"workspace\":\"w\"}\n";
+        let report = adapter.parse(fixture.as_bytes(), &mut sink).unwrap();
+        assert_eq!(report.committed, 1);
+        assert_eq!(report.skipped, 1);
+    }
+
+    #[test]
+    fn unix_milliseconds_convert_to_utc_timestamps() {
+        assert_eq!(
+            rfc3339_from_millis(0).as_deref(),
+            Some("1970-01-01T00:00:00.000Z")
+        );
+        assert_eq!(
+            rfc3339_from_millis(-1).as_deref(),
+            Some("1969-12-31T23:59:59.999Z")
+        );
+        assert_eq!(
+            rfc3339_from_millis(951_782_400_000).as_deref(),
+            Some("2000-02-29T00:00:00.000Z")
+        );
+        assert_eq!(
+            rfc3339_from_millis(1_786_492_800_123).as_deref(),
+            Some("2026-08-12T00:00:00.123Z")
+        );
+        assert_eq!(rfc3339_from_millis(i64::MAX), None);
     }
 
     #[test]
