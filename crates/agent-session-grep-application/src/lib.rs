@@ -7509,12 +7509,12 @@ mod tests {
 
     // ---- source-scoped staging（RFC-0002 §7 bounded ingest）----
 
-    /// 用 BoundedWholeSource provider id（cline）的 fake：默认 probe_source /
-    /// parse_source 走「上限内整读 + 委托字节 parse」路径，无需覆盖新方法。
+    /// A fake with a BoundedWholeSource provider id (aider): the default probe_source /
+    /// parse_source read the capped whole source and delegate to the byte parse.
     struct SourceFake;
     impl ProviderAdapter for SourceFake {
         fn provider_id(&self) -> &str {
-            "cline"
+            "aider"
         }
         fn manifest(&self) -> agent_session_grep_ports::AdapterManifest {
             agent_session_grep_ports::manifest_for(self.provider_id(), None, &[])

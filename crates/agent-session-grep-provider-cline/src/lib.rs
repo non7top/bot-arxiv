@@ -10,13 +10,18 @@
 //! `task_metadata.json` in task directories under CLINE_DATA_DIR/tasks/*/
 //! and ~/.cline/data/tasks/*/.
 
+use agent_session_grep_ports::json_stream::{Visit, stream_json_array};
 use agent_session_grep_ports::{
     AdapterManifest, CanonicalEventSink, Confidence, MessageEvent, ParseReport, ProbeResult,
-    ProviderAdapter, ProviderError, manifest_for,
+    ProviderAdapter, ProviderError, ReadOnlySource, STREAM_RECORD_MAX_BYTES, SliceSource,
+    manifest_for,
 };
 
 /// Variant id surfaced in probe results.
 const VARIANT_ID: &str = "cline/api-conversation-history-v1";
+
+/// Records the probe examines.
+const PROBE_SAMPLE_RECORDS: usize = 8;
 
 /// Cline adapter: parses `api_conversation_history.json` (JSON array of messages).
 pub struct ClineAdapter;
@@ -56,50 +61,47 @@ impl ProviderAdapter for ClineAdapter {
             &[
                 "no session id in the JSON array file; session_native_id is left unset",
                 "no byte spans (whole-file JSON array); native message ids are not preserved (ids are derived, not native)",
+                "the array is read one record at a time with no total size cap; a truncated or damaged document indexes its complete leading records and reports the rest in a diagnostic",
             ],
         )
     }
 
     fn probe(&self, bytes: &[u8]) -> Result<ProbeResult, ProviderError> {
-        let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
-        let text: &str = &decoded;
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        self.probe_source(&SliceSource::new(bytes))
+    }
 
+    fn probe_source(&self, source: &dyn ReadOnlySource) -> Result<ProbeResult, ProviderError> {
         let mut matched = Vec::new();
         let unmatched = Vec::new();
 
-        // Cline is a JSON array (not JSONL). Try to parse as a JSON array.
-        let value: serde_json::Value = match serde_json::from_str(text) {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(ProviderError::AmbiguousVariant(format!(
-                    "not valid JSON array: {e}"
-                )));
-            }
-        };
-
-        let arr = match value.as_array() {
-            Some(a) => a,
-            None => {
-                return Err(ProviderError::AmbiguousVariant(
-                    "expected a JSON array, got a different shape".into(),
-                ));
-            }
-        };
-
-        if arr.is_empty() {
-            return Err(ProviderError::AmbiguousVariant(
-                "empty array: no messages to probe".into(),
-            ));
+        // Cline is a JSON array (not JSONL); the first records decide.
+        let mut sample: Vec<serde_json::Value> = Vec::new();
+        let end = stream_json_array(
+            source,
+            None,
+            &[],
+            STREAM_RECORD_MAX_BYTES,
+            &mut |_, _, record| {
+                sample.push(record);
+                Ok(if sample.len() < PROBE_SAMPLE_RECORDS {
+                    Visit::Continue
+                } else {
+                    Visit::Stop
+                })
+            },
+        )?;
+        if sample.is_empty() {
+            return Err(ProviderError::AmbiguousVariant(match end.problem {
+                Some(problem) => format!("not a JSON array: {problem}"),
+                None => "empty array: no messages to probe".into(),
+            }));
         }
 
-        // Sample up to 8 records to check for conversational messages.
-        let sample = arr.iter().take(8);
         let mut json_records = 0usize;
         let mut conversational = 0usize;
         let mut has_role_field = 0usize;
 
-        for record in sample {
+        for record in &sample {
             json_records += 1;
             if let Some(role) = record.get("role").and_then(serde_json::Value::as_str) {
                 has_role_field += 1;
@@ -142,67 +144,85 @@ impl ProviderAdapter for ClineAdapter {
         bytes: &[u8],
         sink: &mut dyn CanonicalEventSink,
     ) -> Result<ParseReport, ProviderError> {
-        let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
-        let text: &str = &decoded;
+        self.parse_source(&SliceSource::new(bytes), sink)
+    }
 
-        let value: serde_json::Value = serde_json::from_str(text)
-            .map_err(|e| ProviderError::StructuralFatal(format!("not valid JSON: {e}")))?;
-
-        let arr = value
-            .as_array()
-            .ok_or_else(|| ProviderError::StructuralFatal("expected JSON array".into()))?;
-
+    fn parse_source(
+        &self,
+        source: &dyn ReadOnlySource,
+        sink: &mut dyn CanonicalEventSink,
+    ) -> Result<ParseReport, ProviderError> {
         let mut report = ParseReport::default();
         let mut seq: u32 = 0;
 
-        for (idx, record) in arr.iter().enumerate() {
-            let rec: ClineMessage = match serde_json::from_value(record.clone()) {
-                Ok(r) => r,
-                Err(e) => {
-                    report.skipped += 1;
-                    report
-                        .diagnostics
-                        .push(format!("record {idx}: invalid shape, skipped ({e})"));
-                    continue;
+        let end = stream_json_array(
+            source,
+            None,
+            &[],
+            STREAM_RECORD_MAX_BYTES,
+            &mut |_, idx, record| {
+                let rec: ClineMessage = match serde_json::from_value(record) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        report.skipped += 1;
+                        report
+                            .diagnostics
+                            .push(format!("record {idx}: invalid shape, skipped ({e})"));
+                        return Ok(Visit::Continue);
+                    }
+                };
+
+                let role = rec.role.as_str();
+                if !matches!(role, "user" | "assistant") {
+                    return Ok(Visit::Continue);
                 }
-            };
 
-            let role = rec.role.as_str();
-            if !matches!(role, "user" | "assistant") {
-                continue;
+                let content = rec.content.as_ref().unwrap_or(&serde_json::Value::Null);
+                let text = cline_content_text(content);
+                if text.trim().is_empty() {
+                    return Ok(Visit::Continue);
+                }
+
+                let timestamp = rec
+                    .timestamp
+                    .as_ref()
+                    .and_then(|v| v.as_str())
+                    .or_else(|| rec.timestamp.as_ref().and_then(|v| v.as_i64().map(|_| "")));
+
+                sink.emit_message(MessageEvent {
+                    session: None,
+                    seq,
+                    native_id: "",
+                    parent_native_id: None,
+                    role,
+                    text: &text,
+                    timestamp,
+                    is_sidechain: false,
+                    // Cline is a single JSON array, not a line-delimited format: the
+                    // adapter cannot attribute a byte range to one message without
+                    // byte-level JSON parsing. Emitting array-index pseudo-spans
+                    // would violate the span contract (byte offsets into the source),
+                    // so span is left None (capability.rs `source_span: unsupported`).
+                    span: None,
+                })
+                .map_err(|e| ProviderError::StructuralFatal(e.to_string()))?;
+                seq += 1;
+                report.committed += 1;
+                Ok(Visit::Continue)
+            },
+        )?;
+
+        if let Some(problem) = end.problem {
+            if end.elements == 0 {
+                return Err(ProviderError::StructuralFatal(format!(
+                    "not a JSON array: {problem}"
+                )));
             }
-
-            let content = rec.content.as_ref().unwrap_or(&serde_json::Value::Null);
-            let text = cline_content_text(content);
-            if text.trim().is_empty() {
-                continue;
-            }
-
-            let timestamp = rec
-                .timestamp
-                .as_ref()
-                .and_then(|v| v.as_str())
-                .or_else(|| rec.timestamp.as_ref().and_then(|v| v.as_i64().map(|_| "")));
-
-            sink.emit_message(MessageEvent {
-                session: None,
-                seq,
-                native_id: "",
-                parent_native_id: None,
-                role,
-                text: &text,
-                timestamp,
-                is_sidechain: false,
-                // Cline is a single JSON array, not a line-delimited format: the
-                // adapter cannot attribute a byte range to one message without
-                // byte-level JSON parsing. Emitting array-index pseudo-spans
-                // would violate the span contract (byte offsets into the source),
-                // so span is left None (capability.rs `source_span: unsupported`).
-                span: None,
-            })
-            .map_err(|e| ProviderError::StructuralFatal(e.to_string()))?;
-            seq += 1;
-            report.committed += 1;
+            report.skipped += 1;
+            report.diagnostics.push(format!(
+                "{problem}: the {} complete records before it are indexed, the rest of the document is not",
+                end.elements
+            ));
         }
 
         Ok(report)
@@ -349,6 +369,76 @@ mod tests {
             self.texts.push(event.text.to_string());
             Ok(())
         }
+    }
+
+    #[test]
+    fn truncated_array_indexes_the_complete_leading_elements() {
+        let adapter = ClineAdapter::new();
+        let fixture = r#"[{"role":"user","content":"first"},{"role":"assistant","content":"second"},{"role":"user","content":"thi"#;
+        let source = agent_session_grep_ports::SliceSource::new(fixture.as_bytes());
+        assert_eq!(
+            adapter.probe_source(&source).unwrap().confidence,
+            Confidence::Confirmed
+        );
+        let mut sink = TextSink { texts: vec![] };
+        let report = adapter.parse_source(&source, &mut sink).unwrap();
+        assert_eq!(sink.texts, vec!["first".to_string(), "second".to_string()]);
+        assert_eq!(report.committed, 2);
+        assert_eq!(report.skipped, 1);
+        assert!(
+            report.diagnostics.iter().any(|d| d.contains("ends early")),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn array_without_a_complete_element_is_still_refused() {
+        let adapter = ClineAdapter::new();
+        let source = agent_session_grep_ports::SliceSource::new(br#"[{"role":"user","con"#);
+        let mut sink = TextSink { texts: vec![] };
+        assert!(matches!(
+            adapter.parse_source(&source, &mut sink),
+            Err(ProviderError::StructuralFatal(_))
+        ));
+    }
+
+    #[test]
+    fn document_above_the_old_source_cap_is_streamed() {
+        let adapter = ClineAdapter::new();
+        let filler = "x".repeat(1024 * 1024);
+        let count = 34;
+        let elements: Vec<String> = (0..count)
+            .map(|i| format!(r#"{{"role":"user","content":"{i} {filler}"}}"#))
+            .collect();
+        let document = format!("[{}]", elements.join(","));
+        assert!(
+            document.len() as u64 > agent_session_grep_ports::JSON_FAMILY_MAX_SOURCE_BYTES,
+            "fixture must exceed the old cap"
+        );
+        let source = agent_session_grep_ports::SliceSource::new(document.as_bytes());
+        assert_eq!(
+            adapter.probe_source(&source).unwrap().confidence,
+            Confidence::Confirmed
+        );
+        let mut sink = CountSink { count: 0 };
+        let report = adapter.parse_source(&source, &mut sink).unwrap();
+        assert_eq!(sink.count, count);
+        assert_eq!(report.committed, count);
+        assert_eq!(report.skipped, 0);
+    }
+
+    #[test]
+    fn invalid_utf8_inside_an_element_is_replaced_not_refused() {
+        let adapter = ClineAdapter::new();
+        let mut fixture = br#"[{"role":"user","content":"bad "#.to_vec();
+        fixture.push(0xff);
+        fixture.extend_from_slice(br#" byte"}]"#);
+        let source = agent_session_grep_ports::SliceSource::new(&fixture);
+        let mut sink = TextSink { texts: vec![] };
+        let report = adapter.parse_source(&source, &mut sink).unwrap();
+        assert_eq!(report.committed, 1);
+        assert_eq!(sink.texts, vec!["bad \u{fffd} byte".to_string()]);
     }
 
     #[test]

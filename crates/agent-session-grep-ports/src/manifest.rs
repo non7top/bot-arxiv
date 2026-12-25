@@ -11,8 +11,12 @@ pub enum StreamingSupport {
     /// The source is parsed incrementally line-by-line; memory is bounded by
     /// `max_record_size` (the largest single record), not by file size.
     RecordStream,
-    /// The format requires a complete payload (whole-document JSON, Markdown,
-    /// SQLite); production reads are hard-capped by `max_source_size`.
+    /// One JSON document whose array elements are parsed one at a time; memory is
+    /// bounded by `max_record_size` (the largest element), not by file size. A
+    /// damaged document keeps the complete elements read before the damage.
+    ElementStream,
+    /// The format requires a complete payload (Markdown, SQLite); production
+    /// reads are hard-capped by `max_source_size`.
     BoundedWholeSource,
 }
 
@@ -21,8 +25,8 @@ pub enum StreamingSupport {
 /// A record over this size is skipped with a diagnostic naming its size. One record is held
 /// about three times while it is read, decoded and parsed.
 pub const STREAM_RECORD_MAX_BYTES: u64 = 128 * 1024 * 1024;
-/// Maximum complete JSON-family (JSON array / JSONL fallback) or Markdown
-/// source accepted by whole-document adapters (32 MiB).
+/// Maximum complete Markdown source (and Hermes `state.db`) accepted by whole-source
+/// adapters (32 MiB). Single-document JSON is streamed and has no such cap.
 pub const JSON_FAMILY_MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum SQLite source copied through the bounded whole-source path (1 GiB).
 pub const SQLITE_MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -80,10 +84,16 @@ pub struct AdapterManifest {
 /// override the mode per-instance (the format is a property of the provider).
 fn source_consumption(provider_id: &str) -> (StreamingSupport, Option<u64>, Option<u64>) {
     match provider_id {
-        // Whole-document JSON arrays (cline api-conversation-history, hermes
-        // session JSON) and Markdown (aider chat history): the parser needs the
-        // complete document, so production reads carry an honest hard cap.
-        "cline" | "hermes" | "aider" => (
+        // Single-document JSON (cline api-conversation-history array, hermes
+        // session JSON): messages are parsed one array element at a time.
+        "cline" | "hermes" => (
+            StreamingSupport::ElementStream,
+            None,
+            Some(STREAM_RECORD_MAX_BYTES),
+        ),
+        // Markdown (aider chat history): the parser needs the complete document,
+        // so production reads carry an honest hard cap.
+        "aider" => (
             StreamingSupport::BoundedWholeSource,
             Some(JSON_FAMILY_MAX_SOURCE_BYTES),
             None,
@@ -199,10 +209,10 @@ mod tests {
             // exactly one matching limit (record cap for streaming, source cap
             // for whole-source formats) — RFC-0002 §7 honesty, never unbounded.
             match manifest.streaming_support {
-                StreamingSupport::RecordStream => {
+                StreamingSupport::RecordStream | StreamingSupport::ElementStream => {
                     assert!(
                         manifest.max_record_size.is_some() && manifest.max_source_size.is_none(),
-                        "{provider_id}: record stream must declare max_record_size only"
+                        "{provider_id}: a stream must declare max_record_size only"
                     );
                 }
                 StreamingSupport::BoundedWholeSource => {
@@ -217,10 +227,10 @@ mod tests {
 
     #[test]
     fn source_consumption_classifies_formats_honestly() {
-        // JSONL transcripts stream records; whole-document JSON/Markdown/SQLite
-        // carry an explicit hard cap. This is the release-blocking RFC-0002 §7
-        // honesty contract: no adapter may silently claim streaming while its
-        // parser needs the complete source.
+        // JSONL transcripts stream records, single-document JSON streams array
+        // elements; Markdown/SQLite carry an explicit hard cap. This is the
+        // release-blocking RFC-0002 §7 honesty contract: no adapter may silently
+        // claim streaming while its parser needs the complete source.
         for provider_id in IMPLEMENTED_PROVIDERS {
             let manifest = manifest_for(provider_id, fixture_revision(provider_id), &[]);
             let line_based = matches!(
@@ -235,15 +245,14 @@ mod tests {
                     | "qoder"
                     | "tencent-codebuddy"
             );
-            assert_eq!(
-                manifest.streaming_support,
-                if line_based {
-                    StreamingSupport::RecordStream
-                } else {
-                    StreamingSupport::BoundedWholeSource
-                },
-                "{provider_id}"
-            );
+            let expected = if line_based {
+                StreamingSupport::RecordStream
+            } else if matches!(provider_id, "cline" | "hermes") {
+                StreamingSupport::ElementStream
+            } else {
+                StreamingSupport::BoundedWholeSource
+            };
+            assert_eq!(manifest.streaming_support, expected, "{provider_id}");
         }
     }
 

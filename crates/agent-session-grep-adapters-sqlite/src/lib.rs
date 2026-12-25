@@ -128,6 +128,15 @@ fn title_from_user_text(text: &str) -> String {
 const BULK_INSERT_ROWS_PER_CHUNK: usize = 100;
 const _: () = assert!(8 * BULK_INSERT_ROWS_PER_CHUNK <= 950);
 
+/// Digest of the indexed token stream, kept in `fts_ids.text_hash` because the
+/// contentless `fts` cannot return the text for the "is this source current" check.
+fn fts_text_hash(tokens: &str) -> Vec<u8> {
+    blake3::hash(tokens.as_bytes()).as_bytes()[..16].to_vec()
+}
+
+/// `fts_ids` row: wire id, identity JSON, fts rowid, token digest.
+type FtsIdsRow = (String, String, Option<i64>, Option<Vec<u8>>);
+
 type PlacementInsertRow<'a> = (
     &'a str,
     &'a str,
@@ -2096,71 +2105,12 @@ impl SqliteStore {
         if current < 20 {
             Self::migrate_v19_to_v20(conn)?;
         }
+        if current < 21 {
+            Self::migrate_v20_to_v21(conn)?;
+        }
         if current < 22 {
             Self::migrate_v21_to_v22(conn)?;
         }
-        // 不随 user_version 门控：旧 v7 库（本列存在前建成的）打开时同样需要。
-        Self::ensure_fts_ids_rowid(conn)?;
-        Ok(())
-    }
-
-    /// 确保 `fts_ids` 边车携带 `fts_rowid` 列（v7 内的加法扩展，`user_version` 不变）。
-    ///
-    /// FTS5 表的 `id` 列是内容列而非 rowid，旧删除语句按内容比较会整表扫描
-    /// （`SCAN fts VIRTUAL TABLE INDEX 0`），每批提交成本 O(全库)。本列把
-    /// fts5 行的 rowid 回写到边车，删除改按 rowid 定位（O(1)）。
-    /// 新库在 v3 建表时已带本列，此处直接短路——open（含只读 open）不再为
-    /// 新库执行 ALTER+回填事务；只有 fts_rowid 列加入前建成的旧 v7 库首次
-    /// 打开时走 ALTER+回填：`fts` 与 `fts_ids` 自 v3 起同事务写入、一一对应，
-    /// 用 `id_json` 连接即可把 fts5 已分配的行 rowid 抄进边车；session/document
-    /// 实体无 fts 行，保持 NULL（删除按 NULL 定位即无操作）。
-    /// ALTER 与回填在同一事务内，崩溃不留半成品；重跑因列已存在直接短路。
-    /// 并发打开旧库时 ALTER/回填可能遇 BUSY/LOCKED——经 [`backend`] 归一为
-    /// 可重试的 WriterBusy，调用方应重试而非当作锁损坏。
-    fn ensure_fts_ids_rowid(conn: &Connection) -> PortResult<()> {
-        let has_fts_rowid = conn
-            .prepare("PRAGMA table_info(fts_ids)")
-            .map_err(backend)?
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(backend)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(backend)?
-            .iter()
-            .any(|name| name == "fts_rowid");
-        if has_fts_rowid {
-            return Ok(());
-        }
-        let tx = conn.unchecked_transaction().map_err(backend)?;
-        tx.execute_batch("ALTER TABLE fts_ids ADD COLUMN fts_rowid INTEGER;")
-            .map_err(backend)?;
-        let rows: Vec<(String, i64)> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT fi.wire_id, f.rowid
-                     FROM fts f JOIN fts_ids fi ON fi.id_json = f.id",
-                )
-                .map_err(backend)?;
-            let mapped = stmt
-                .query_map([], |row| {
-                    let wire: String = row.get(0)?;
-                    let rid: i64 = row.get(1)?;
-                    Ok((wire, rid))
-                })
-                .map_err(backend)?;
-            let mut out = Vec::new();
-            for row in mapped {
-                out.push(row.map_err(backend)?);
-            }
-            out
-        };
-        for (wire_id, fts_rowid) in rows {
-            tx.execute(
-                "UPDATE fts_ids SET fts_rowid = ?2 WHERE wire_id = ?1",
-                rusqlite::params![wire_id, fts_rowid],
-            )
-            .map_err(backend)?;
-        }
-        tx.commit().map_err(backend)?;
         Ok(())
     }
 
@@ -2778,13 +2728,127 @@ impl SqliteStore {
         tx.commit().map_err(backend)
     }
 
+    /// Replace the stored-content `fts` with a contentless one (`fts5(text,
+    /// content='', contentless_delete=1)`) and index the catalog again.
+    ///
+    /// `fts_ids` gains `text_hash` and a partial index on `fts_rowid`; search
+    /// and the "is this source current" check use them instead of the dropped
+    /// `fts.id` and `fts.text` columns. Every entity that had an `fts` row is
+    /// indexed again from the catalog, with the same text projection and token
+    /// transform as `index rebuild`
+    /// ([`SqliteStore::batch_upsert_fts_in_tx`]), in the same transaction as
+    /// `user_version = 21`, so a store is never left without an index.
+    /// Generation and projection version stay as they are: tokens and hits do
+    /// not change.
+    fn migrate_v20_to_v21(conn: &Connection) -> PortResult<()> {
+        Self::migrate_v20_to_v21_inner(conn, false)
+    }
+
+    fn migrate_v20_to_v21_inner(conn: &Connection, inject_failure: bool) -> PortResult<()> {
+        let columns: BTreeSet<String> = conn
+            .prepare("PRAGMA table_info(fts_ids)")
+            .map_err(backend)?
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(backend)?
+            .collect::<Result<_, _>>()
+            .map_err(backend)?;
+        let tx = conn.unchecked_transaction().map_err(backend)?;
+        // Stores from before the rowid column existed get it here, empty:
+        // every row is rewritten below.
+        if !columns.contains("fts_rowid") {
+            tx.execute_batch("ALTER TABLE fts_ids ADD COLUMN fts_rowid INTEGER;")
+                .map_err(backend)?;
+        }
+        if !columns.contains("text_hash") {
+            tx.execute_batch("ALTER TABLE fts_ids ADD COLUMN text_hash BLOB;")
+                .map_err(backend)?;
+        }
+        // Only entities that have a row in the old `fts` are indexed again: a
+        // catalog row that never had one (legacy stores until their re-ingest) must
+        // not gain a sidecar identity here. A store that already has the new
+        // layout (version stamp rewound) keeps its index.
+        let old_layout = tx
+            .prepare("PRAGMA table_info(fts)")
+            .map_err(backend)?
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(backend)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(backend)?
+            .iter()
+            .any(|name| name == "id");
+        let indexed: Vec<String> = if old_layout {
+            tx.prepare(
+                "SELECT fi.wire_id FROM fts f
+                 JOIN fts_ids fi ON fi.id_json = f.id
+                 ORDER BY fi.wire_id",
+            )
+            .map_err(backend)?
+            .query_map([], |row| row.get(0))
+            .map_err(backend)?
+            .collect::<Result<_, _>>()
+            .map_err(backend)?
+        } else {
+            Vec::new()
+        };
+        if old_layout {
+            tx.execute_batch(
+                "DROP TABLE fts;
+                 CREATE VIRTUAL TABLE fts USING fts5(text, content='', contentless_delete=1);
+                 UPDATE fts_ids SET fts_rowid = NULL, text_hash = NULL;",
+            )
+            .map_err(backend)?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS fts_ids_fts_rowid
+             ON fts_ids(fts_rowid) WHERE fts_rowid IS NOT NULL;",
+        )
+        .map_err(backend)?;
+
+        for ids in chunk_ids(&indexed) {
+            // The identity comes from the sidecar: the wire string alone cannot
+            // restore the stability level.
+            let mut stmt = tx
+                .prepare(&format!(
+                    "SELECT fts_ids.id_json, catalog.payload
+                     FROM fts_ids JOIN catalog ON catalog.id = fts_ids.wire_id
+                     WHERE fts_ids.wire_id IN ({})
+                     ORDER BY fts_ids.wire_id",
+                    in_placeholders(ids.len())
+                ))
+                .map_err(backend)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(backend)?;
+            let mut chunk: Vec<(StableId, Vec<u8>, String)> = Vec::new();
+            for row in rows {
+                let (id_json, payload) = row.map_err(backend)?;
+                let id: StableId = serde_json::from_str(&id_json).map_err(backend)?;
+                let text = searchable_text(&payload);
+                chunk.push((id, payload, text));
+            }
+            drop(stmt);
+            Self::batch_upsert_fts_in_tx(&tx, &chunk)?;
+        }
+        tx.execute_batch("PRAGMA user_version = 21;")
+            .map_err(backend)?;
+
+        if inject_failure {
+            return Err(PortError::Backend(
+                "injected v20-to-v21 migration failure".into(),
+            ));
+        }
+
+        tx.commit().map_err(backend)
+    }
+
     /// Add the v22 per-source parse facts to `source_scans` (additive, non-destructive).
     ///
     /// `skipped_records` and `truncated_fields` count what the last scan of the source left
     /// out. NULL means unknown: rows written before this version stay NULL until the source is
     /// scanned again, and every commit of a source resets them until its facts are recorded.
-    /// v21 is not a step of its own here, so the step also upgrades a v20 database and is
-    /// safe to run when the columns already exist.
+    /// The step is safe to run when the columns already exist.
     fn migrate_v21_to_v22(conn: &Connection) -> PortResult<()> {
         Self::migrate_v21_to_v22_inner(conn, false)
     }
@@ -3871,24 +3935,23 @@ impl SqliteStore {
             if id.kind() != IdKind::Message {
                 continue;
             }
-            // fts 的 `id` 是内容列（UNINDEXED），按它比较会让每条消息的 current
-            // 判定整表扫描（B1 路径 O(N²)）；改经 fts_ids 边车的 fts_rowid 按
-            // rowid O(1) 定位。边车缺行或 fts_rowid 为 NULL 时按“无 fts 行”处理
-            // （rowid = NULL 匹配不到行）→ 不 current，提交路径会重建该行。
-            let indexed_text: Option<String> = conn
+            // The sidecar keeps a digest of the token stream written to the
+            // contentless `fts`; no fts row (NULL rowid or hash) means not current,
+            // and the commit path rebuilds the row.
+            let indexed_hash: Option<Vec<u8>> = conn
                 .query_row(
-                    "SELECT text FROM fts
-                     WHERE rowid = (SELECT fts_rowid FROM fts_ids WHERE wire_id = ?1)",
+                    "SELECT text_hash FROM fts_ids
+                     WHERE wire_id = ?1 AND fts_rowid IS NOT NULL",
                     [id.as_str()],
-                    |row| row.get(0),
+                    |row| row.get::<_, Option<Vec<u8>>>(0),
                 )
                 .optional()
-                .map_err(backend)?;
-            // fts 存的是 CJK n-gram（单字 + bigram）变换后的正文（见 fts 写入侧），
-            // current 判定必须对同一 text 施加同一 transform 再比较，否则已同步
-            // 的源每次重同步都被误判为 not-current、反复推进 generation。
-            let expected = fts_tokens_cjk(text);
-            if indexed_text.as_deref() != Some(expected.as_str()) {
+                .map_err(backend)?
+                .flatten();
+            // Same CJK n-gram transform as the write side, or a synced source
+            // would look stale on every sync and advance the generation each time.
+            let expected = fts_text_hash(&fts_tokens_cjk(text));
+            if indexed_hash.as_deref() != Some(expected.as_slice()) {
                 return Ok(false);
             }
         }
@@ -4896,25 +4959,25 @@ impl SqliteStore {
                     return Ok(false);
                 }
             }
-            // Indexed text: batched reads mapping wire_id -> fts text.
-            let mut fts_text: BTreeMap<String, String> = BTreeMap::new();
+            // Indexed text: batched reads mapping wire_id -> digest of the fts tokens.
+            let mut fts_text: BTreeMap<String, Vec<u8>> = BTreeMap::new();
             for chunk in chunk_ids(&ids) {
                 let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
                 let mut stmt = conn
                     .prepare(&format!(
-                        "SELECT fi.wire_id, f.text FROM fts f
-                         JOIN fts_ids fi ON fi.id_json = f.id
-                         WHERE fi.wire_id IN ({placeholders})"
+                        "SELECT wire_id, text_hash FROM fts_ids
+                         WHERE wire_id IN ({placeholders})
+                           AND fts_rowid IS NOT NULL AND text_hash IS NOT NULL"
                     ))
                     .map_err(backend)?;
                 let rows = stmt
                     .query_map(rusqlite::params_from_iter(chunk.iter().copied()), |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
                     })
                     .map_err(backend)?;
                 for row in rows {
-                    let (wire_id, text) = row.map_err(backend)?;
-                    fts_text.insert(wire_id, text);
+                    let (wire_id, text_hash) = row.map_err(backend)?;
+                    fts_text.insert(wire_id, text_hash);
                 }
             }
             for (id, _payload, text) in &source.entries {
@@ -4926,9 +4989,9 @@ impl SqliteStore {
                 if id.kind() != IdKind::Message {
                     continue;
                 }
-                // 与写入侧同一 transform：fts 正文存的是 fts_tokens_cjk(text)。
-                let expected = fts_tokens_cjk(text);
-                if fts_text.get(id.as_str()).map(String::as_str) != Some(expected.as_str()) {
+                // Same transform as the write side: the digest is of fts_tokens_cjk(text).
+                let expected = fts_text_hash(&fts_tokens_cjk(text));
+                if fts_text.get(id.as_str()).map(Vec::as_slice) != Some(expected.as_slice()) {
                     return Ok(false);
                 }
             }
@@ -8065,31 +8128,37 @@ impl SqliteStore {
             // 显式 rowid 的顺序与消息实体顺序一一对应；非 Message 边车行 rowid 为 NULL。
             // 先收集自有行（id_json/wire 是逐实体新建的 String，不能跨语句借用），
             // 再在 execute 语句内取引用构造参数。
-            let mut fts_rows: Vec<(i64, String, String)> = Vec::new();
-            let mut fts_ids_rows: Vec<(String, String, Option<i64>)> = Vec::new();
+            let mut fts_rows: Vec<(i64, String)> = Vec::new();
+            let mut fts_ids_rows: Vec<FtsIdsRow> = Vec::new();
             for (id, _payload, text) in chunk {
                 let id_json = serde_json::to_string(id).map_err(backend)?;
                 if id.kind() == IdKind::Message {
                     let fts_rowid = allocate_rowid()?;
-                    fts_rows.push((fts_rowid, id_json.clone(), fts_tokens_cjk(text)));
-                    fts_ids_rows.push((id.as_str().to_string(), id_json, Some(fts_rowid)));
+                    let tokens = fts_tokens_cjk(text);
+                    let text_hash = fts_text_hash(&tokens);
+                    fts_rows.push((fts_rowid, tokens));
+                    fts_ids_rows.push((
+                        id.as_str().to_string(),
+                        id_json,
+                        Some(fts_rowid),
+                        Some(text_hash),
+                    ));
                 } else {
-                    fts_ids_rows.push((id.as_str().to_string(), id_json, None));
+                    fts_ids_rows.push((id.as_str().to_string(), id_json, None, None));
                 }
             }
             if !fts_rows.is_empty() {
-                const _: () = assert!(3 * BULK_INSERT_ROWS_PER_CHUNK <= 950);
+                const _: () = assert!(2 * BULK_INSERT_ROWS_PER_CHUNK <= 950);
                 let sql = format!(
-                    "INSERT INTO fts(rowid, id, text) VALUES {}",
-                    multi_row_values(fts_rows.len(), 3)
+                    "INSERT INTO fts(rowid, text) VALUES {}",
+                    multi_row_values(fts_rows.len(), 2)
                 );
                 let params: Vec<&dyn rusqlite::ToSql> = fts_rows
                     .iter()
-                    .flat_map(|(rowid, id_json, text)| {
+                    .flat_map(|(rowid, text)| {
                         let c0: &dyn rusqlite::ToSql = rowid;
-                        let c1: &dyn rusqlite::ToSql = id_json;
-                        let c2: &dyn rusqlite::ToSql = text;
-                        [c0, c1, c2]
+                        let c1: &dyn rusqlite::ToSql = text;
+                        [c0, c1]
                     })
                     .collect();
                 tx.execute(&sql, rusqlite::params_from_iter(params))
@@ -8097,18 +8166,19 @@ impl SqliteStore {
             }
             trace_fts_time += trace::elapsed(trace_chunk);
             let trace_sidecar = trace::begin();
-            const _: () = assert!(3 * BULK_INSERT_ROWS_PER_CHUNK <= 950);
+            const _: () = assert!(4 * BULK_INSERT_ROWS_PER_CHUNK <= 950);
             let sql = format!(
-                "INSERT INTO fts_ids(wire_id, id_json, fts_rowid) VALUES {}",
-                multi_row_values(fts_ids_rows.len(), 3)
+                "INSERT INTO fts_ids(wire_id, id_json, fts_rowid, text_hash) VALUES {}",
+                multi_row_values(fts_ids_rows.len(), 4)
             );
             let params: Vec<&dyn rusqlite::ToSql> = fts_ids_rows
                 .iter()
-                .flat_map(|(wire, id_json, rowid)| {
+                .flat_map(|(wire, id_json, rowid, text_hash)| {
                     let c0: &dyn rusqlite::ToSql = wire;
                     let c1: &dyn rusqlite::ToSql = id_json;
                     let c2: &dyn rusqlite::ToSql = rowid;
-                    [c0, c1, c2]
+                    let c3: &dyn rusqlite::ToSql = text_hash;
+                    [c0, c1, c2, c3]
                 })
                 .collect();
             tx.execute(&sql, rusqlite::params_from_iter(params))
@@ -8149,21 +8219,19 @@ impl SqliteStore {
         .map_err(backend)?;
         tx.execute("DELETE FROM fts_ids WHERE wire_id = ?1", [id.as_str()])
             .map_err(backend)?;
-        let fts_rowid = if id.kind() == IdKind::Message {
+        let (fts_rowid, text_hash) = if id.kind() == IdKind::Message {
             // 索引侧 CJK n-gram（ADR-0007，单字 + bigram）：`SearchIndex::index`
             // 与 `CatalogStore::put` 两条单条写入路径与批量提交共用同一 transform。
-            tx.execute(
-                "INSERT INTO fts(id, text) VALUES(?1, ?2)",
-                rusqlite::params![id_json, fts_tokens_cjk(text)],
-            )
-            .map_err(backend)?;
-            Some(tx.last_insert_rowid())
+            let tokens = fts_tokens_cjk(text);
+            tx.execute("INSERT INTO fts(text) VALUES(?1)", [&tokens])
+                .map_err(backend)?;
+            (Some(tx.last_insert_rowid()), Some(fts_text_hash(&tokens)))
         } else {
-            None
+            (None, None)
         };
         tx.execute(
-            "INSERT INTO fts_ids(wire_id, id_json, fts_rowid) VALUES(?1, ?2, ?3)",
-            rusqlite::params![id.as_str(), id_json, fts_rowid],
+            "INSERT INTO fts_ids(wire_id, id_json, fts_rowid, text_hash) VALUES(?1, ?2, ?3, ?4)",
+            rusqlite::params![id.as_str(), id_json, fts_rowid, text_hash],
         )
         .map_err(backend)?;
         Ok(())
@@ -8270,7 +8338,7 @@ impl SqliteStore {
         let resolver: &dyn RepoSlugResolver = &**self.repo_slug_resolver.borrow();
         Self::rebuild_all_session_search_in_tx(&tx, resolver, repo_identity)?;
         // 与提交路径一致：只有 Message 实体重投影进 fts，且把 fts5 行 rowid 回写
-        // 进 fts_ids 边车，删除才能按 rowid 定位（见 ensure_fts_ids_rowid）。
+        // 进 fts_ids 边车，删除才能按 rowid 定位。
         // 批量多行写入（与提交路径共用 batch_upsert_fts_in_tx；整表清空后
         // rowid 从 1 起显式分配，语义与逐行 last_insert_rowid 一致）。
         Self::batch_upsert_fts_in_tx(&tx, &upserts)?;
@@ -9185,6 +9253,15 @@ pub const INDEX_PROJECTION_VERSION: u32 = 2;
 /// 回填 `full`，未知格式 fail-closed。catalog/FTS/关系与活跃 generation 水位、
 /// 恢复/重放/冲突检测语义都不因 compact 改变。
 ///
+/// v20: `session_activity` projection (provider, first/last timestamp, message
+/// count per Session).
+///
+/// v21: `fts` becomes a contentless table (`content='', contentless_delete=1`)
+/// without the `id` column, so the message text is no longer stored a second
+/// time. `fts_ids` gains `text_hash` (the "is this source current" comparison)
+/// and an index on `fts_rowid` (search joins `fts_ids` to `fts` by rowid). The
+/// migration rewrites the index from the catalog.
+///
 /// v22: `source_scans` gains nullable `skipped_records` and `truncated_fields` (NULL means
 /// unknown): what the last scan of each source left out, read by the session source notes.
 pub const SCHEMA_VERSION: i64 = 22;
@@ -10071,20 +10148,21 @@ impl SearchIndex for SqliteStore {
         if safe_query.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let mut sql = String::from("SELECT f.id, bm25(fts) FROM fts AS f WHERE fts MATCH ?1");
+        let mut sql = String::from(
+            "SELECT fi.id_json, bm25(fts) FROM fts AS f
+             JOIN fts_ids fi ON fi.fts_rowid = f.rowid
+             WHERE fts MATCH ?1",
+        );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(safe_query.clone())];
         append_message_predicates(
             &mut sql,
             &mut params,
-            "(SELECT wire_id FROM fts_ids WHERE id_json = f.id)",
+            "fi.wire_id",
             query.filters,
             facets,
             include_system,
         );
-        sql.push_str(
-            " ORDER BY bm25(fts),
-             (SELECT wire_id FROM fts_ids WHERE id_json = f.id) LIMIT ?",
-        );
+        sql.push_str(" ORDER BY bm25(fts), fi.wire_id LIMIT ?");
         params.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
         let mut stmt = conn.prepare(&sql).map_err(backend)?;
         let rows = stmt
@@ -12834,9 +12912,9 @@ mod tests {
         // 消息 FTS：从权威 catalog payload 重投影后施加旧变换。
         let rows: Vec<(i64, Vec<u8>)> = conn
             .prepare(
-                "SELECT f.rowid, c.payload FROM fts f
-                 JOIN fts_ids fi ON fi.id_json = f.id
-                 JOIN catalog c ON c.id = fi.wire_id",
+                "SELECT fi.fts_rowid, c.payload FROM fts_ids fi
+                 JOIN catalog c ON c.id = fi.wire_id
+                 WHERE fi.fts_rowid IS NOT NULL",
             )
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -13130,20 +13208,17 @@ mod tests {
         // 只回退写入侧、留下查询侧变换造成两侧错配。
         let store = SqliteStore::open_in_memory().unwrap();
         let id = sid(IdKind::Message, b"raw-han");
-        let id_json = serde_json::to_string(&id).unwrap();
         {
             let conn = store.conn.borrow();
             conn.execute(
-                "INSERT INTO fts(id, text) VALUES(?1, ?2)",
-                rusqlite::params![
-                    id_json,
-                    "我们已经在生产环境配置了数据库迁移，备份策略也更新了"
-                ],
+                "INSERT INTO fts(text) VALUES(?1)",
+                ["我们已经在生产环境配置了数据库迁移，备份策略也更新了"],
             )
             .unwrap();
+            let fts_rowid = conn.last_insert_rowid();
             conn.execute(
-                "INSERT INTO fts_ids(wire_id, id_json, fts_rowid) VALUES(?1, ?2, NULL)",
-                rusqlite::params![id.as_str(), serde_json::to_string(&id).unwrap()],
+                "INSERT INTO fts_ids(wire_id, id_json, fts_rowid) VALUES(?1, ?2, ?3)",
+                rusqlite::params![id.as_str(), serde_json::to_string(&id).unwrap(), fts_rowid],
             )
             .unwrap();
         }
@@ -13527,6 +13602,160 @@ mod tests {
         assert_eq!(version, 20);
     }
 
+    fn v21_fixture_entries() -> Vec<(StableId, Vec<u8>, String)> {
+        ["alpha searchable body", "请帮我做配置备份 clippy"]
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                let id = sid(IdKind::Message, format!("v21-{i}").as_bytes());
+                let payload = serde_json::json!({ "role": "user", "text": text })
+                    .to_string()
+                    .into_bytes();
+                (id, payload, (*text).to_string())
+            })
+            .collect()
+    }
+
+    /// Rewrite a current store into the v20 layout: `fts` keeps its own copy of the
+    /// text next to an `id` column, and `fts_ids` has no `text_hash`.
+    fn downgrade_to_v20_fts_layout(store: &SqliteStore, entries: &[(StableId, Vec<u8>, String)]) {
+        let conn = store.conn.borrow();
+        let rows: Vec<(String, i64)> = conn
+            .prepare("SELECT id_json, fts_rowid FROM fts_ids WHERE fts_rowid IS NOT NULL")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), entries.len());
+        conn.execute_batch(
+            "DROP TABLE fts;
+             CREATE VIRTUAL TABLE fts USING fts5(id UNINDEXED, text);
+             DROP INDEX fts_ids_fts_rowid;
+             ALTER TABLE fts_ids DROP COLUMN text_hash;
+             PRAGMA user_version = 20;",
+        )
+        .unwrap();
+        for (id_json, rowid) in rows {
+            let id: StableId = serde_json::from_str(&id_json).unwrap();
+            let text = &entries.iter().find(|(e, _, _)| *e == id).unwrap().2;
+            conn.execute(
+                "INSERT INTO fts(rowid, id, text) VALUES(?1, ?2, ?3)",
+                rusqlite::params![rowid, id_json, fts_tokens_cjk(text)],
+            )
+            .unwrap();
+        }
+    }
+
+    fn fts_columns(conn: &Connection) -> Vec<String> {
+        conn.prepare("PRAGMA table_info(fts)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn v21_migration_makes_fts_contentless_and_keeps_search_and_currency() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let entries = v21_fixture_entries();
+        assert!(store.commit_batch_if_changed(&entries).unwrap());
+        downgrade_to_v20_fts_layout(&store, &entries);
+        assert_eq!(fts_columns(&store.conn.borrow()), ["id", "text"]);
+        let generation = store.active_generation().unwrap();
+
+        SqliteStore::migrate(&store.conn.borrow()).unwrap();
+
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(fts_columns(&store.conn.borrow()), ["text"]);
+        let stored_text: i64 = store
+            .conn
+            .borrow()
+            .query_row(
+                "SELECT COUNT(*) FROM fts WHERE text IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_text, 0, "the fts table must not keep the text");
+        assert_eq!(table_count(&store, "fts"), 2);
+        assert_eq!(store.query("alpha", 10).unwrap().len(), 1);
+        assert_eq!(store.query("配置备份", 10).unwrap().len(), 1);
+        assert_eq!(store.query("clippy", 10).unwrap().len(), 1);
+        assert_eq!(
+            store.active_generation().unwrap(),
+            generation,
+            "the migration must not invalidate cursors"
+        );
+        // The rewritten sidecar makes the unchanged corpus current again.
+        assert!(!store.commit_batch_if_changed(&entries).unwrap());
+        assert_eq!(store.active_generation().unwrap(), generation);
+        // A changed body is not current, and the old tokens stop matching.
+        let mut changed = entries.clone();
+        changed[0].1 = serde_json::json!({ "role": "user", "text": "omega replacement" })
+            .to_string()
+            .into_bytes();
+        changed[0].2 = "omega replacement".into();
+        assert!(store.commit_batch_if_changed(&changed).unwrap());
+        assert!(store.query("alpha", 10).unwrap().is_empty());
+        assert_eq!(store.query("omega", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_reaches_the_sidecar_through_the_fts_rowid_index() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        assert!(
+            store
+                .commit_batch_if_changed(&v21_fixture_entries())
+                .unwrap()
+        );
+        let conn = store.conn.borrow();
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT fi.id_json, bm25(fts) FROM fts AS f
+                 JOIN fts_ids fi ON fi.fts_rowid = f.rowid
+                 WHERE fts MATCH 'alpha' ORDER BY bm25(fts), fi.wire_id LIMIT 10",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| step.contains("fts_ids_fts_rowid")),
+            "the sidecar must be read through its rowid index: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn injected_v20_to_v21_failure_rolls_back_the_fts_rewrite() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let entries = v21_fixture_entries();
+        assert!(store.commit_batch_if_changed(&entries).unwrap());
+        downgrade_to_v20_fts_layout(&store, &entries);
+
+        let conn = store.conn.borrow();
+        let error = SqliteStore::migrate_v20_to_v21_inner(&conn, true).unwrap_err();
+        assert!(
+            matches!(error, PortError::Backend(message) if message.contains("injected v20-to-v21"))
+        );
+        assert!(conn.is_autocommit());
+        assert_eq!(fts_columns(&conn), ["id", "text"]);
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 20);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 2, "the failed step leaves the old index intact");
+
+        SqliteStore::migrate_v20_to_v21(&conn).unwrap();
+        assert_eq!(fts_columns(&conn), ["text"]);
+    }
+
     #[test]
     fn v22_adds_the_source_fact_columns_to_a_v20_database_and_keeps_its_rows() {
         let conn = Connection::open_in_memory().unwrap();
@@ -13858,20 +14087,20 @@ mod tests {
         };
         assert_eq!(catalog_payloads(&store_a), catalog_payloads(&store_b));
 
-        // fts 正文逐实体相等（fts 存 id_json + transform 后正文）。
-        let fts_rows = |store: &SqliteStore| -> BTreeMap<String, String> {
+        // The indexed token stream is equal per entity (compared through its digest).
+        let fts_hashes = |store: &SqliteStore| -> BTreeMap<String, Option<Vec<u8>>> {
             let conn = store.conn.borrow();
             let mut stmt = conn
-                .prepare("SELECT id, text FROM fts ORDER BY id")
+                .prepare("SELECT wire_id, text_hash FROM fts_ids ORDER BY wire_id")
                 .unwrap();
             stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
             })
             .unwrap()
             .map(Result::unwrap)
             .collect()
         };
-        assert_eq!(fts_rows(&store_a), fts_rows(&store_b));
+        assert_eq!(fts_hashes(&store_a), fts_hashes(&store_b));
 
         // fts_ids 边车逐实体相等（wire_id → id_json）。fts_rowid 是 FTS 内部
         // 物理 rowid，批量和顺序插入的分配顺序可以不同，不属于目录语义；下方
@@ -13892,16 +14121,16 @@ mod tests {
                 .conn
                 .borrow()
                 .query_row(
-                    "SELECT COUNT(*) FROM fts f
-                     JOIN fts_ids fi ON fi.id_json = f.id
-                     WHERE fi.fts_rowid IS NULL OR fi.fts_rowid != f.rowid",
+                    "SELECT COUNT(*) FROM fts_ids fi
+                     WHERE fi.fts_rowid IS NOT NULL
+                       AND NOT EXISTS (SELECT 1 FROM fts f WHERE f.rowid = fi.fts_rowid)",
                     [],
                     |row| row.get(0),
                 )
                 .unwrap();
             assert_eq!(
                 mismatched, 0,
-                "fts_ids.fts_rowid must match the fts row's actual rowid"
+                "fts_ids.fts_rowid must point at an existing fts row"
             );
         }
 
@@ -15302,8 +15531,8 @@ mod tests {
 
     #[test]
     fn fts_rowids_track_rows_across_commit_rebuild_and_delete() {
-        // 回归：fts5 的 id 列是内容列不是 rowid；fts_ids.fts_rowid 边车必须与
-        // fts 行一一对应，且对批量提交、rebuild、按 wire 别名删除保持一致。
+        // fts_ids.fts_rowid must point at exactly one fts row per message and stay
+        // consistent across batch commit, rebuild and delete by wire alias.
         let store = SqliteStore::open_in_memory().unwrap();
         let messages: Vec<StableId> = (0..50)
             .map(|i| sid(IdKind::Message, format!("rowid-{i}").as_bytes()))
@@ -15344,17 +15573,14 @@ mod tests {
         let conn = store.conn.borrow();
         let mismatch: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM fts f
-                 JOIN fts_ids fi ON fi.id_json = f.id
-                 WHERE fi.fts_rowid IS NULL OR fi.fts_rowid != f.rowid",
+                "SELECT COUNT(*) FROM fts_ids fi
+                 WHERE fi.fts_rowid IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM fts f WHERE f.rowid = fi.fts_rowid)",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(
-            mismatch, 0,
-            "every fts row must carry its rowid in the sidecar"
-        );
+        assert_eq!(mismatch, 0, "every sidecar rowid must point at an fts row");
         let fts_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM fts", [], |row| row.get(0))
             .unwrap();
@@ -15374,14 +15600,18 @@ mod tests {
         let conn = store.conn.borrow();
         let mismatch: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM fts f
-                 JOIN fts_ids fi ON fi.id_json = f.id
-                 WHERE fi.fts_rowid IS NULL OR fi.fts_rowid != f.rowid",
+                "SELECT COUNT(*) FROM fts_ids fi
+                 WHERE fi.fts_rowid IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM fts f WHERE f.rowid = fi.fts_rowid)",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
         assert_eq!(mismatch, 0, "rebuild must restore the rowid sidecar");
+        let fts_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(fts_rows, 50, "rebuild must leave one fts row per message");
         drop(conn);
 
         // 按 wire 别名（from_wire 降级为 Unstable）删除仍能定位到 fts 行。
@@ -15455,8 +15685,9 @@ mod tests {
 
     #[test]
     fn v7_open_backfills_fts_rowid_for_legacy_rows() {
-        // 旧 v7 库（fts_rowid 列加入前建成）首次打开必须回填边车：fts 行按
-        // id_json 与 fts_ids 一一对应，回填后按 wire 别名删除才能按 rowid 定位。
+        // A store from before the fts_rowid column existed must come out of the v21
+        // migration with every message pointing at its rewritten fts row, so a
+        // delete by wire alias can find it by rowid.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy-fts.db");
         let p = path.to_string_lossy().into_owned();
@@ -15494,16 +15725,17 @@ mod tests {
         }
         let store = open_migration_fixture(&p);
         let conn = store.conn.borrow();
-        let mismatch: i64 = conn
+        let missing: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM fts f
-                 JOIN fts_ids fi ON fi.id_json = f.id
-                 WHERE fi.fts_rowid IS NULL OR fi.fts_rowid != f.rowid",
-                [],
+                "SELECT COUNT(*) FROM fts_ids fi
+                 WHERE fi.wire_id = ?1
+                   AND (fi.fts_rowid IS NULL
+                        OR NOT EXISTS (SELECT 1 FROM fts f WHERE f.rowid = fi.fts_rowid))",
+                [legacy.as_str()],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(mismatch, 0, "legacy fts rows must be backfilled on open");
+        assert_eq!(missing, 0, "legacy message must be re-indexed on open");
         let session_rid: Option<i64> = conn
             .query_row(
                 "SELECT fts_rowid FROM fts_ids WHERE wire_id = 'legacy-session'",
@@ -16694,20 +16926,19 @@ mod tests {
             store.query("short", 10).unwrap().is_empty(),
             "short projection must not shadow the merged text"
         );
-        // fts 行文本 == searchable_text(合并后 payload)。
+        // The indexed tokens are those of searchable_text(merged payload).
         let conn = store.conn.borrow();
-        let fts_text: String = conn
+        let indexed_hash: Vec<u8> = conn
             .query_row(
-                "SELECT f.text FROM fts f
-                 JOIN fts_ids fi ON fi.id_json = f.id
-                 WHERE fi.wire_id = ?1",
+                "SELECT text_hash FROM fts_ids WHERE wire_id = ?1",
                 [msg.as_str()],
                 |row| row.get(0),
             )
             .unwrap();
         drop(conn);
         assert_eq!(
-            fts_text, "the long body that must stay searchable",
+            indexed_hash,
+            fts_text_hash(&fts_tokens_cjk("the long body that must stay searchable")),
             "fts must project from the merged payload"
         );
         // 内容级 no-op 恢复：同一语料重同步不推进 generation。
@@ -16951,8 +17182,8 @@ mod tests {
 
     #[test]
     fn fresh_schema_carries_fts_rowid_without_open_time_ddl() {
-        // 回归（Minor-6）：fts_rowid 列直接进 v3 建表 DDL，新库首次 open（含只读）
-        // 不再执行 ALTER+回填事务；旧 v7 库仍走 ensure_fts_ids_rowid 的一次性回填。
+        // The fts_rowid column is part of the v3 CREATE TABLE, so a fresh store needs no
+        // ALTER at open; stores from before the column are fixed by the v21 migration.
         let store = SqliteStore::open_in_memory().unwrap();
         let conn = store.conn.borrow();
         let has_fts_rowid: i64 = conn

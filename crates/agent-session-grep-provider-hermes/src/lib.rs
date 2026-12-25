@@ -24,10 +24,14 @@
 //! `state.db` column shape. Field shapes and the per-message extraction are
 //! adapted from those sources under their licenses.
 
+use std::io::BufRead;
+
 use agent_session_grep_ports::MetadataResolution;
+use agent_session_grep_ports::json_stream::{ArrayValue, JsonHeader, Visit, stream_json_array};
 use agent_session_grep_ports::{
-    AdapterManifest, CanonicalEventSink, Confidence, MessageEvent, ParseReport, ProbeResult,
-    ProviderAdapter, ProviderError, manifest_for,
+    AdapterManifest, CanonicalEventSink, Confidence, JSON_FAMILY_MAX_SOURCE_BYTES, MessageEvent,
+    ParseReport, ProbeResult, ProviderAdapter, ProviderError, ReadOnlySource,
+    STREAM_RECORD_MAX_BYTES, SliceSource, manifest_for, read_bounded_source,
 };
 
 mod sqlite_state;
@@ -65,20 +69,7 @@ impl Default for OpenHermesAdapter {
     }
 }
 
-/// Minimal deserialization target for a Hermes session file.
-///
-/// Only fields needed for parse are modeled; unknown fields are silently
-/// ignored (forward-compatible).
-#[derive(serde::Deserialize)]
-struct HermesSessionFile {
-    #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    session_start: Option<String>,
-    #[serde(default)]
-    messages: Option<Vec<HermesMessage>>,
-}
-
+/// One element of the session's `messages` array; unknown fields are ignored.
 #[derive(serde::Deserialize)]
 struct HermesMessage {
     #[serde(default)]
@@ -108,20 +99,23 @@ impl ProviderAdapter for OpenHermesAdapter {
                 "state.db messages report no adopted native id: `messages.id` is a per-database rowid, so canonical message identity stays document-scoped and rowids appear only in diagnostics",
                 "state.db tool calls decode both documented shapes but every call/result association is non-authoritative: no call id is synthesized, no parent edge and no tool activity is emitted",
                 "state.db rows/cells/tool calls are bounded (4_096 sessions, 250_000 messages, 8 MiB per cell, 64 MiB per database, 32 tool calls per message, 200_000 per database); exceeding a bound fails the source instead of truncating it",
-                "the production whole-source ceiling stays 32 MiB (shared with the JSON variant), so a larger state.db is rejected by the selection layer before this adapter runs; the adapter's own 1 GiB snapshot cap only applies to direct byte callers",
+                "session JSON is read one message at a time with no total size cap; a truncated or damaged document indexes its complete leading messages and reports the rest in a diagnostic",
+                "the production whole-source ceiling for a state.db stays 32 MiB, so a larger one is rejected by the selection layer before this adapter runs; the adapter's own 1 GiB snapshot cap only applies to direct byte callers",
                 "discovery still registers only `~/.hermes/sessions`: state.db sources are ingested by explicit path until a multi-root discovery table exists",
             ],
         )
     }
 
     fn probe(&self, bytes: &[u8]) -> Result<ProbeResult, ProviderError> {
-        if sqlite_state::has_sqlite_header(bytes) {
-            exclusive_claim(true, probe_session_json(bytes).is_ok())?;
-            return sqlite_state::probe(bytes);
+        self.probe_source(&SliceSource::new(bytes))
+    }
+
+    fn probe_source(&self, source: &dyn ReadOnlySource) -> Result<ProbeResult, ProviderError> {
+        if starts_with_sqlite_header(source)? {
+            exclusive_claim(true, probe_session_json(source).is_ok())?;
+            return sqlite_state::probe(&read_state_db(source)?);
         }
-        let json = probe_session_json(bytes);
-        exclusive_claim(sqlite_state::has_sqlite_header(bytes), json.is_ok())?;
-        json
+        probe_session_json(source)
     }
 
     fn parse(
@@ -129,64 +123,107 @@ impl ProviderAdapter for OpenHermesAdapter {
         bytes: &[u8],
         sink: &mut dyn CanonicalEventSink,
     ) -> Result<ParseReport, ProviderError> {
-        if sqlite_state::has_sqlite_header(bytes) {
-            return sqlite_state::parse(bytes, sink);
+        self.parse_source(&SliceSource::new(bytes), sink)
+    }
+
+    fn parse_source(
+        &self,
+        source: &dyn ReadOnlySource,
+        sink: &mut dyn CanonicalEventSink,
+    ) -> Result<ParseReport, ProviderError> {
+        if starts_with_sqlite_header(source)? {
+            return sqlite_state::parse(&read_state_db(source)?, sink);
         }
-        parse_session_json(bytes, sink)
+        parse_session_json(source, sink)
     }
 }
 
-/// Probe the `hermes/session-json-v1` document variant (unchanged behaviour).
-fn probe_session_json(bytes: &[u8]) -> Result<ProbeResult, ProviderError> {
-    let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
-    let text: &str = &decoded;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
-    if text.is_empty() {
+fn starts_with_sqlite_header(source: &dyn ReadOnlySource) -> Result<bool, ProviderError> {
+    let mut reader = source
+        .open()
+        .map_err(|e| ProviderError::Io(e.to_string()))?;
+    let head = reader
+        .fill_buf()
+        .map_err(|e| ProviderError::Io(e.to_string()))?;
+    Ok(sqlite_state::has_sqlite_header(head))
+}
+
+/// `state.db` is buffered whole; this is the 32 MiB ceiling the variant has always had.
+fn read_state_db(source: &dyn ReadOnlySource) -> Result<Vec<u8>, ProviderError> {
+    read_bounded_source(source, JSON_FAMILY_MAX_SOURCE_BYTES)
+}
+
+/// Messages the probe examines.
+const PROBE_SAMPLE_MESSAGES: usize = 64;
+
+/// Probe the `hermes/session-json-v1` document variant.
+fn probe_session_json(source: &dyn ReadOnlySource) -> Result<ProbeResult, ProviderError> {
+    if source
+        .is_blank()
+        .map_err(|e| ProviderError::Io(e.to_string()))?
+    {
         return Err(ProviderError::AmbiguousVariant(
             "empty input: nothing to probe".into(),
         ));
     }
-    if !text.starts_with('{') {
-        return Err(ProviderError::AmbiguousVariant(
-            "input does not start with a JSON object".into(),
-        ));
+    let mut sampled = 0usize;
+    let mut role_ok = true;
+    let end = stream_json_array(
+        source,
+        Some("messages"),
+        &["session_id"],
+        STREAM_RECORD_MAX_BYTES,
+        &mut |_, _, message| {
+            sampled += 1;
+            role_ok &= message.get("role").is_some();
+            Ok(if sampled < PROBE_SAMPLE_MESSAGES {
+                Visit::Continue
+            } else if role_ok {
+                Visit::Stop
+            } else {
+                // `session_id` may follow the messages and decides this case.
+                Visit::SkipRest
+            })
+        },
+    )?;
+    if sampled == 0 {
+        // Damage after the sampled messages does not change what the sample shows.
+        if let Some(problem) = end.problem {
+            return Err(ProviderError::AmbiguousVariant(format!(
+                "not a Hermes session JSON object: {problem}"
+            )));
+        }
+        // Empty transcript: reject outright (nothing to parse), even when a
+        // `session_id` is present.
+        if end.array_value == ArrayValue::Array {
+            return Err(ProviderError::AmbiguousVariant(
+                "top-level `messages` array is empty".into(),
+            ));
+        }
     }
-    let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|e| ProviderError::AmbiguousVariant(format!("not valid JSON: {e}")))?;
 
     let mut matched = Vec::new();
     let mut unmatched = Vec::new();
 
-    // Empty transcript: reject outright (nothing to parse), even when a
-    // `session_id` is present.
-    if let Some(serde_json::Value::Array(items)) = value.get("messages")
-        && items.is_empty()
-    {
-        return Err(ProviderError::AmbiguousVariant(
-            "top-level `messages` array is empty".into(),
-        ));
-    }
-
-    let messages_ok = match value.get("messages") {
-        Some(serde_json::Value::Array(items)) => {
-            let role_ok = items.iter().all(|m| m.get("role").is_some());
+    let messages_ok = match end.array_value {
+        ArrayValue::Array => {
             matched.push(format!(
-                "top-level `messages` array with {} element(s)",
-                items.len()
+                "top-level `messages` array, first {sampled} element(s) sampled"
             ));
             if !role_ok {
                 unmatched.push("some message elements lack a `role` field".into());
             }
             role_ok
         }
-        Some(_) => {
+        ArrayValue::Null | ArrayValue::Other => {
             unmatched.push("top-level `messages` is not an array".into());
             false
         }
-        None => false,
+        ArrayValue::Absent => false,
     };
 
-    let session_id_ok = value
+    let session_id_ok = end
+        .header
         .get("session_id")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());
@@ -208,41 +245,77 @@ fn probe_session_json(bytes: &[u8]) -> Result<ProbeResult, ProviderError> {
     })
 }
 
-/// Parse the `hermes/session-json-v1` document variant (unchanged behaviour).
+fn start_of(header: &JsonHeader) -> Option<String> {
+    header
+        .get("session_start")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// `session_start` is the timestamp of messages without their own, so it must be
+/// known before the first message even when the key follows the `messages` array.
+fn session_start_of(source: &dyn ReadOnlySource) -> Result<Option<String>, ProviderError> {
+    let mut at_first = None;
+    let end = stream_json_array(
+        source,
+        Some("messages"),
+        &["session_start"],
+        STREAM_RECORD_MAX_BYTES,
+        &mut |header, _, _| {
+            at_first = Some(start_of(header));
+            Ok(Visit::Stop)
+        },
+    )?;
+    match at_first {
+        Some(Some(start)) => Ok(Some(start)),
+        None => Ok(start_of(&end.header)),
+        Some(None) => {
+            let end = stream_json_array(
+                source,
+                Some("messages"),
+                &["session_start"],
+                STREAM_RECORD_MAX_BYTES,
+                &mut |_, _, _| Ok(Visit::SkipRest),
+            )?;
+            Ok(start_of(&end.header))
+        }
+    }
+}
+
+/// Parse the `hermes/session-json-v1` document variant.
 fn parse_session_json(
-    bytes: &[u8],
+    source: &dyn ReadOnlySource,
     sink: &mut dyn CanonicalEventSink,
 ) -> Result<ParseReport, ProviderError> {
-    let (decoded, _) = agent_session_grep_ports::decode_lossy(bytes);
-    let text: &str = &decoded;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let session: HermesSessionFile = serde_json::from_str(text)
-        .map_err(|e| ProviderError::StructuralFatal(format!("not a Hermes session JSON: {e}")))?;
-
+    let session_start = session_start_of(source)?;
     let mut report = ParseReport::default();
-    let session_start = session.session_start.as_deref();
-
-    if let Some(id) = session.session_id.as_deref()
-        && !id.trim().is_empty()
-    {
-        let id = id.trim();
-        report.session_native_id = Some(id.to_string());
-        report.session_observation.provider_session_id =
-            MetadataResolution::Resolved(id.to_string());
-    }
-
     let mut seq: u32 = 0;
-    if let Some(messages) = &session.messages {
-        for msg in messages.iter() {
+
+    let end = stream_json_array(
+        source,
+        Some("messages"),
+        &["session_id"],
+        STREAM_RECORD_MAX_BYTES,
+        &mut |_, idx, value| {
+            let msg: HermesMessage = match serde_json::from_value(value) {
+                Ok(msg) => msg,
+                Err(e) => {
+                    report.skipped += 1;
+                    report
+                        .diagnostics
+                        .push(format!("message {idx}: invalid shape, skipped ({e})"));
+                    return Ok(Visit::Continue);
+                }
+            };
             let role = msg.role.as_str();
             if !matches!(role, "user" | "assistant") {
-                continue;
+                return Ok(Visit::Continue);
             }
             let Some(content) = msg.content.as_deref() else {
-                continue;
+                return Ok(Visit::Continue);
             };
             if content.trim().is_empty() {
-                continue;
+                return Ok(Visit::Continue);
             }
             let text = match msg.reasoning.as_deref().filter(|r| !r.trim().is_empty()) {
                 Some(reasoning) => format!("[thinking]\n{reasoning}\n[/thinking]\n{content}"),
@@ -252,7 +325,7 @@ fn parse_session_json(
                 .timestamp
                 .as_ref()
                 .and_then(serde_json::Value::as_str)
-                .or(session_start);
+                .or(session_start.as_deref());
             sink.emit_message(MessageEvent {
                 session: None,
                 seq,
@@ -267,7 +340,38 @@ fn parse_session_json(
             .map_err(|e| ProviderError::StructuralFatal(e.to_string()))?;
             seq += 1;
             report.committed += 1;
+            Ok(Visit::Continue)
+        },
+    )?;
+
+    if end.array_value == ArrayValue::Other {
+        return Err(ProviderError::StructuralFatal(
+            "not a Hermes session JSON: `messages` is not an array".into(),
+        ));
+    }
+    if let Some(problem) = end.problem {
+        if end.elements == 0 {
+            return Err(ProviderError::StructuralFatal(format!(
+                "not a Hermes session JSON: {problem}"
+            )));
         }
+        report.skipped += 1;
+        report.diagnostics.push(format!(
+            "{problem}: the {} complete messages before it are indexed, the rest of the document is not",
+            end.elements
+        ));
+    }
+
+    if let Some(id) = end
+        .header
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        && !id.trim().is_empty()
+    {
+        let id = id.trim();
+        report.session_native_id = Some(id.to_string());
+        report.session_observation.provider_session_id =
+            MetadataResolution::Resolved(id.to_string());
     }
 
     Ok(report)
@@ -487,5 +591,122 @@ mod tests {
             "<system-reminder>reminder text</system-reminder>"
         );
         assert_eq!(sink.events[1].text, "# AGENTS.md instructions");
+    }
+
+    #[test]
+    fn truncated_session_indexes_the_complete_leading_messages() {
+        let adapter = OpenHermesAdapter::new();
+        let fixture = r#"{"session_id": "s-cut", "session_start": "2026-04-18T04:53:25",
+          "messages": [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "second"},
+            {"role": "user", "content": "thi"#;
+        let source = SliceSource::new(fixture.as_bytes());
+        assert_eq!(
+            adapter.probe_source(&source).unwrap().confidence,
+            Confidence::Confirmed
+        );
+        let mut sink = CapturingSink::default();
+        let report = adapter.parse_source(&source, &mut sink).unwrap();
+        assert_eq!(report.committed, 2);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.session_native_id.as_deref(), Some("s-cut"));
+        assert_eq!(sink.events[1].text, "second");
+        assert_eq!(
+            sink.events[1].timestamp.as_deref(),
+            Some("2026-04-18T04:53:25")
+        );
+        assert!(
+            report.diagnostics.iter().any(|d| d.contains("ends early")),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn session_without_a_complete_message_is_still_refused() {
+        let adapter = OpenHermesAdapter::new();
+        let source = SliceSource::new(br#"{"session_id": "s", "messages": [{"role": "us"#);
+        let mut sink = CapturingSink::default();
+        assert!(matches!(
+            adapter.parse_source(&source, &mut sink),
+            Err(ProviderError::StructuralFatal(_))
+        ));
+    }
+
+    #[test]
+    fn session_above_the_old_source_cap_is_streamed() {
+        let adapter = OpenHermesAdapter::new();
+        let filler = "x".repeat(1024 * 1024);
+        let count = 34;
+        let messages: Vec<String> = (0..count)
+            .map(|i| format!(r#"{{"role":"user","content":"{i} {filler}"}}"#))
+            .collect();
+        let document = format!(
+            r#"{{"session_id":"s-big","messages":[{}]}}"#,
+            messages.join(",")
+        );
+        assert!(
+            document.len() as u64 > agent_session_grep_ports::JSON_FAMILY_MAX_SOURCE_BYTES,
+            "fixture must exceed the old cap"
+        );
+        let source = SliceSource::new(document.as_bytes());
+        assert_eq!(
+            adapter.probe_source(&source).unwrap().confidence,
+            Confidence::Confirmed
+        );
+        let mut sink = CapturingSink::default();
+        let report = adapter.parse_source(&source, &mut sink).unwrap();
+        assert_eq!(report.committed, count);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.session_native_id.as_deref(), Some("s-big"));
+    }
+
+    #[test]
+    fn session_start_after_the_messages_still_dates_them() {
+        let adapter = OpenHermesAdapter::new();
+        let fixture = r#"{"messages": [{"role": "user", "content": "late header"}],
+          "session_start": "2026-04-18T04:53:25"}"#;
+        let mut sink = CapturingSink::default();
+        adapter.parse(fixture.as_bytes(), &mut sink).unwrap();
+        assert_eq!(
+            sink.events[0].timestamp.as_deref(),
+            Some("2026-04-18T04:53:25")
+        );
+    }
+
+    #[test]
+    fn message_of_an_unexpected_shape_is_skipped_not_fatal() {
+        let adapter = OpenHermesAdapter::new();
+        let fixture = r#"{"session_id": "s", "messages": [
+            {"role": "user", "content": ["not", "text"]},
+            {"role": "user", "content": "kept"}]}"#;
+        let mut sink = CapturingSink::default();
+        let report = adapter.parse(fixture.as_bytes(), &mut sink).unwrap();
+        assert_eq!(report.committed, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(sink.events[0].text, "kept");
+    }
+
+    #[test]
+    fn non_array_messages_is_refused() {
+        let adapter = OpenHermesAdapter::new();
+        let mut sink = CapturingSink::default();
+        assert!(matches!(
+            adapter.parse(br#"{"session_id": "s", "messages": 7}"#, &mut sink),
+            Err(ProviderError::StructuralFatal(_))
+        ));
+    }
+
+    #[test]
+    fn state_db_above_the_ceiling_is_refused_with_a_size_error() {
+        let adapter = OpenHermesAdapter::new();
+        let mut big = b"SQLite format 3\0".to_vec();
+        big.resize(JSON_FAMILY_MAX_SOURCE_BYTES as usize + 1, 0);
+        let source = SliceSource::new(&big);
+        assert!(matches!(
+            adapter.probe_source(&source),
+            Err(ProviderError::SourceTooLarge { .. })
+        ));
     }
 }

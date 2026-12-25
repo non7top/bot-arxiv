@@ -105,9 +105,12 @@ ProbeResult
   opened repeatedly. Production parsing of JSONL adapters streams line by line through
   `BoundedLineReader`; the memory bound is one record (manifest `max_record_size`,
   128 MiB), independent of file size. A record over the bound is skipped with a
-  diagnostic instead of refusing the file. Whole-document formats (JSON array /
-  Markdown / SQLite) cannot be streamed and use an explicit, tested `max_source_size`
-  limit (32 MiB for the JSON family, 1 GiB for SQLite). The manifest fields
+  diagnostic instead of refusing the file. Single-document JSON (cline array, hermes
+  session JSON) is read by `json_stream::stream_json_array` one array element at a time
+  (`ElementStream`, bounded by `max_record_size`, no total cap); a truncated or damaged
+  document keeps its complete leading elements. Whole-document formats (Markdown /
+  SQLite) cannot be streamed and use an explicit, tested `max_source_size` limit
+  (32 MiB for Markdown, 1 GiB for SQLite). The manifest fields
   `streaming_support` / `max_source_size` / `max_record_size` declare this honestly:
   nothing claims streaming while reading the whole source.
 - 快照读取（`agent-session-grep-adapters-sqlite::source_fs`）的 capture / verify
