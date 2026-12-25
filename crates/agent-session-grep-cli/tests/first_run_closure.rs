@@ -376,3 +376,94 @@ fn human_search_shows_antigravity_workspace_and_prompt_title() {
     assert!(text.contains("refactor th"), "{text}");
     assert!(!text.contains("USER_REQUEST"), "{text}");
 }
+
+#[test]
+fn antigravity_transcript_and_transcript_full_index_each_step_once() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("agy-dup.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let id = "11111111-2222-4333-8444-555555555555";
+    let logs = sb
+        .home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs).expect("create antigravity logs dir");
+
+    let step = |index: u64, source: &str, created: &str, content: &str, truncated: bool| {
+        let marker = if truncated {
+            ",\"truncated_fields\":[\"content\"]"
+        } else {
+            ""
+        };
+        format!(
+            "{{\"step_index\":{index},\"source\":\"{source}\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"{created}\",\"content\":{}{marker}}}\n",
+            serde_json::to_string(content).unwrap()
+        )
+    };
+    // The short file keeps 2048 characters at each end of a long field around a marker line.
+    let full_text = format!(
+        "{} middleneedle {}{}",
+        "a".repeat(2048),
+        "m".repeat(6000),
+        "z".repeat(2048)
+    );
+    let short_text = format!(
+        "{}\n<truncated 6012 chars>\n{}",
+        "a".repeat(2048),
+        "z".repeat(2048)
+    );
+    let user = |content: &str| step(0, "USER_EXPLICIT", "2026-08-14T01:00:00Z", content, false);
+    let short = format!(
+        "{}{}{}",
+        user("first prompt"),
+        step(1, "MODEL", "2026-08-14T01:00:01Z", &short_text, true),
+        step(2, "MODEL", "2026-08-14T01:00:02Z", "closing reply", false),
+    );
+    let full = format!(
+        "{}{}{}",
+        user("first prompt"),
+        step(1, "MODEL", "2026-08-14T01:00:01Z", &full_text, false),
+        step(2, "MODEL", "2026-08-14T01:00:02Z", "closing reply", false),
+    );
+    let short_path = logs.join("transcript.jsonl");
+    let full_path = logs.join("transcript_full.jsonl");
+    std::fs::write(&short_path, short).expect("write transcript");
+    std::fs::write(&full_path, full).expect("write transcript_full");
+
+    for path in [&short_path, &full_path] {
+        let synced = sb.run(&["--db", &db_s, "--robot", "sync", &path.to_string_lossy()]);
+        assert!(
+            synced.status.success(),
+            "stdout={} stderr={}",
+            stdout(&synced),
+            stderr(&synced)
+        );
+    }
+
+    let conn = rusqlite::Connection::open(&db).expect("open db");
+    let messages: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM catalog WHERE id LIKE 'msg_v1_%'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count messages");
+    assert_eq!(messages, 3, "each step is one message, not one per file");
+    let placements: i64 = conn
+        .query_row("SELECT COUNT(*) FROM message_placements", [], |row| {
+            row.get(0)
+        })
+        .expect("count placements");
+    assert_eq!(placements, 6, "one placement per step in each file");
+    drop(conn);
+
+    // The text that only the untruncated file has is searchable.
+    let out = sb.run(&["--db", &db_s, "search", "middleneedle"]);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    assert!(stdout(&out).contains("msg_v1_"), "{}", stdout(&out));
+}

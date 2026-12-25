@@ -1,25 +1,29 @@
-//! Antigravity adapter（`antigravity/transcript-jsonl-v1`）的确定性 property 套件。
+//! Deterministic property suite for the Antigravity adapter (`antigravity/transcript-jsonl-v1`).
 //!
-//! 用固定种子生成随机 step-record 流（USER_EXPLICIT / MODEL / SYSTEM /
-//! CONVERSATION_HISTORY / 空正文 / 非字符串 content / 坏行 / 混合行尾），
-//! 逐条验证结构不变量：
+//! Generates random step-record streams from fixed seeds (USER_EXPLICIT / MODEL / SYSTEM /
+//! CONVERSATION_HISTORY / empty body / non-string content / bad lines / mixed line endings)
+//! and checks the structural invariants:
 //!
-//! 1. span 回切：每条消息的 span 切回快照字节等于其源 step 行（去行尾）；
-//! 2. seq 从 0 连续，committed == emit 数 == ground truth 消息数；
-//! 3. 确定性：同一字节两次解析，事件流与报告完全一致；
-//! 4. 元数据透传：role/text/timestamp 原样（content 空时回退 thinking）、
-//!    native_id 恒空、无 parent/sidechain；
-//! 5. 坏行只递增 skipped/diagnostics，绝不吞消息；会话身份绝不臆造
-//!    （session_native_id 恒 None + 固定一条 identity 诊断）；
-//! 6. probe 对任意字节永不 panic；Ok 时 confidence 非 Ambiguous 且 variant 恒为自身。
+//! 1. span round trip: each message's span slices back to its source step line (without the
+//!    line ending);
+//! 2. seq is contiguous from 0, and committed == emitted == ground-truth message count;
+//! 3. determinism: parsing the same bytes twice gives identical events and report;
+//! 4. metadata pass-through: role/text/timestamp verbatim (thinking when content is empty),
+//!    native_id is the step-local `step<N>-<hash>`, no parent/sidechain;
+//! 5. bad lines only raise skipped/diagnostics and never swallow messages; session identity is
+//!    never invented (session_native_id always None plus one fixed identity diagnostic);
+//! 6. probe never panics on arbitrary bytes; when Ok, confidence is not Ambiguous and the
+//!    variant is its own.
 //!
-//! 另含 golden fixture 的 seeded 确定性变异（截断 / 插入 / 删除 / 翻转 / 拆行 /
-//! 乱序行）语料：parse 永不 panic——Ok 则消息字段合法（span 界内且回切源行、
-//! committed==emit、正文非空），Err 则 recoverable 由上层回滚；变异源字节前后
-//! 不变（RFC-0002 §7 只读契约，经 testkit `assert_read_only` 守护）。
+//! Also covers seeded, deterministic mutations of the golden fixture (truncate / insert /
+//! delete / flip / split lines / shuffle lines): parse never panics. On Ok the message fields
+//! are legal (span in bounds and slicing back to the source line, committed == emitted, body
+//! not empty); on Err the caller rolls back. The mutated source bytes are unchanged before and
+//! after (RFC-0002 section 7 read-only contract, guarded by the testkit `assert_read_only`).
 //!
-//! 零新依赖（repo 惯例）：本地 xorshift64* PRNG + 固定种子表；断言信息一律携带
-//! seed，失败可用该 seed 单独重放；不落盘、不联网。
+//! No new dependencies (repo convention): a local xorshift64* PRNG and a fixed seed table;
+//! every assertion message carries the seed so a failure can be replayed alone; no disk, no
+//! network.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -529,8 +533,9 @@ fn prop_parse_is_deterministic() {
     });
 }
 
-/// 性质 4：role / text / timestamp 相对 ground truth 原样透传；native_id 恒空
-/// （step_index 是文件内序号，不是跨文档 id）、无 parent、无 sidechain。
+/// Property 4: role / text / timestamp pass through verbatim against the ground truth;
+/// native_id is the step-local `step<N>-<hash>` (the conversation id is added by the CLI);
+/// no parent, no sidechain.
 #[test]
 fn prop_metadata_survives_verbatim() {
     for_each_seed(|seed, case| {
@@ -554,9 +559,19 @@ fn prop_metadata_survives_verbatim() {
                 got.timestamp, want.timestamp,
                 "seed={seed} seq={seq}: timestamp 必须等于通过 is_rfc3339 的 created_at"
             );
-            assert_eq!(
-                got.native_id, "",
-                "seed={seed} seq={seq}: antigravity 无原生消息 id，native_id 恒空"
+            let local = got
+                .native_id
+                .strip_prefix("step")
+                .and_then(|rest| rest.split_once('-'));
+            assert!(
+                local.is_some_and(|(index, hash)| {
+                    !index.is_empty()
+                        && index.bytes().all(|b| b.is_ascii_digit())
+                        && hash.len() == 16
+                        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                }),
+                "seed={seed} seq={seq}: native_id must be step<N>-<16 hex>, got {:?}",
+                got.native_id
             );
             assert_eq!(
                 got.parent_native_id, None,

@@ -4,7 +4,7 @@
   "messages": [
     {
       "is_sidechain": false,
-      "native_id": "",
+      "native_id": "step0-53fb72f073c4c2ec",
       "parent_native_id": null,
       "role": "user",
       "seq": 0,
@@ -17,7 +17,7 @@
     },
     {
       "is_sidechain": false,
-      "native_id": "",
+      "native_id": "step2-f6cedcb15fc34007",
       "parent_native_id": null,
       "role": "assistant",
       "seq": 1,
@@ -30,7 +30,7 @@
     },
     {
       "is_sidechain": false,
-      "native_id": "",
+      "native_id": "step3-a375548e0e8b4bfd",
       "parent_native_id": null,
       "role": "assistant",
       "seq": 2,
@@ -43,7 +43,7 @@
     },
     {
       "is_sidechain": false,
-      "native_id": "",
+      "native_id": "step4-72341ce79e33255d",
       "parent_native_id": null,
       "role": "user",
       "seq": 3,
