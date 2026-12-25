@@ -36,8 +36,8 @@ TAG_TRIGGER = re.compile(r"(?m)^\s+tags:\s*$")
 # the same lockfile/feature/target contract.
 RELEASE_BUILD_WORKFLOWS = ("release.yml", "release-verify.yml")
 OS_FAMILIES = ("windows", "ubuntu", "macos")
-# OS families switched off in release-verify.yml for now; empty this tuple when
-# they are re-enabled. release.yml keeps the full contract.
+# OS families switched off in both release workflows for now; empty this tuple
+# when they are re-enabled.
 VERIFY_DISABLED_FAMILIES = ("windows", "macos")
 
 
@@ -165,7 +165,7 @@ class WorkflowContractTests(unittest.TestCase):
         }
         for name in RELEASE_BUILD_WORKFLOWS:
             text = read_workflow(name)
-            disabled = VERIFY_DISABLED_FAMILIES if name == "release-verify.yml" else ()
+            disabled = VERIFY_DISABLED_FAMILIES
             runners = MATRIX_RUNNER.findall(text)
             for family in OS_FAMILIES:
                 if family in disabled:
@@ -188,17 +188,17 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn("fail-fast: false", text, f"{name}: fail-fast is on")
             self.assertIn("timeout-minutes:", text, f"{name}: matrix has no timeout")
 
-    def test_release_matrix_promises_both_macos_arches(self) -> None:
-        # assemble job fails unless four archives and four manifests exist, so
-        # the tagged matrix must keep building both macOS targets.
-        targets = set(MATRIX_TARGET.findall(read_workflow("release.yml")))
-        self.assertIn("x86_64-apple-darwin", targets)
-        self.assertIn("aarch64-apple-darwin", targets)
+    def test_assemble_expects_exactly_the_targets_the_matrix_builds(self) -> None:
+        # The assemble job fails unless every promised target has an archive,
+        # so its list must follow the build matrix.
+        text = read_workflow("release.yml")
+        built = set(MATRIX_TARGET.findall(text))
+        block = text.split("$expectedTargets = @(", 1)[1].split(")", 1)[0]
+        expected = set(re.findall(r"'([^']+)'", block))
+        self.assertEqual(expected, built)
 
     def test_verify_matrix_keeps_one_runner_per_os_family(self) -> None:
-        # Deliberate difference from release.yml: one runner per OS family
-        # keeps verification runner minutes down; the release matrix still
-        # covers the second macOS arch.
+        # One runner per OS family keeps verification runner minutes down.
         runners = MATRIX_RUNNER.findall(read_workflow("release-verify.yml"))
         expected = len(OS_FAMILIES) - len(VERIFY_DISABLED_FAMILIES)
         self.assertEqual(len(runners), expected, f"verify runners: {runners}")
@@ -225,12 +225,32 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("contents: write", text)
         self.assertNotIn("secrets.", text)
 
-    def test_release_publish_job_is_tag_gated_and_uses_its_repository(self) -> None:
+    def test_release_publish_job_never_runs_on_dispatch_and_uses_its_repository(
+        self,
+    ) -> None:
         text = read_workflow("release.yml")
-        self.assertIn(
-            "if: github.event_name == 'push' && github.ref_type == 'tag'", text
-        )
+        self.assertIn("if: github.event_name != 'workflow_dispatch'", text)
         self.assertIn("GH_REPO: ${{ github.repository }}", text)
+
+    def test_release_please_run_starts_the_release_and_empty_tag_skips_it(self) -> None:
+        # A tag made with GITHUB_TOKEN does not trigger the tag push, so the
+        # release-please run is the trigger; a main push without a tag must
+        # skip every job.
+        text = read_workflow("release.yml")
+        self.assertIn("workflow_run:\n    workflows: [release-please]", text)
+        self.assertEqual(text.count("if: needs.tag.outputs.tag != ''"), 2)
+        self.assertIn("github.event.workflow_run.head_sha", text)
+
+    def test_release_files_are_attested_and_signed_before_upload(self) -> None:
+        text = read_workflow("release.yml")
+        attest = text.index("actions/attest-build-provenance@")
+        sign = text.index("cosign sign-blob")
+        upload = text.index("gh release upload")
+        self.assertLess(attest, sign)
+        self.assertLess(sign, upload)
+        self.assertIn("id-token: write", text)
+        self.assertIn("attestations: write", text)
+        self.assertIn('if [ "$signed" -eq 0 ]', text)
 
 
 if __name__ == "__main__":
