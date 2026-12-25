@@ -2052,18 +2052,20 @@ mod tests {
 
     #[test]
     fn parse_source_skips_oversized_record_and_indexes_the_rest() {
-        // One record over the 8 MiB limit must not refuse the file: the records around it
+        // One record over the record limit must not refuse the file: the records around it
         // are indexed and the skipped one is reported (issue 4).
         let record = |text: &str| {
             format!(
                 "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n"
             )
         };
-        let oversized = record(
-            &"a".repeat((agent_session_grep_ports::STREAM_RECORD_MAX_BYTES as usize) + 1024),
-        );
-        let input = format!("{}{}{}", record("before"), oversized, record("after"));
-        let source = agent_session_grep_ports::SliceSource::new(input.as_bytes());
+        let huge = agent_session_grep_ports::STREAM_RECORD_MAX_BYTES as usize + 1024;
+        let mut input = record("before").into_bytes();
+        input.extend_from_slice(br#"{"type":"user","message":{"role":"user","content":""#);
+        input.resize(input.len() + huge, b'a');
+        input.extend_from_slice(b"\"}}\n");
+        input.extend_from_slice(record("after").as_bytes());
+        let source = agent_session_grep_ports::SliceSource::new(&input);
         let mut sink = CollectingSink::default();
         let report = ClaudeCodeAdapter::new()
             .parse_source(&source, &mut sink)
