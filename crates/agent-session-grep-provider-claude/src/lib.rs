@@ -163,16 +163,14 @@ fn claude_line_may_need_deserialize(line: &[u8]) -> bool {
         return true;
     }
 
-    const IGNORED_TYPES: [&[u8]; 10] = [
+    const IGNORED_TYPES: [&[u8]; 8] = [
         b"summary",
-        b"custom-title",
         b"mode",
         b"permission-mode",
         b"file-history-snapshot",
         b"file-history-delta",
         b"attachment",
         b"last-prompt",
-        b"queue-operation",
         b"agent-name",
     ];
     !markers
@@ -296,6 +294,76 @@ struct RawBlock {
     /// `tool_result` block 的失败标记；缺失视为 false（成功）。
     #[serde(default, rename = "is_error")]
     is_error: bool,
+}
+
+/// The fields of a `queue-operation` record that matter here; all other records never reach it.
+#[derive(Deserialize)]
+struct QueueOperationLine {
+    #[serde(default)]
+    operation: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CustomTitleLine {
+    #[serde(default, rename = "customTitle")]
+    custom_title: Option<String>,
+}
+
+/// A prompt typed while the assistant was still working (`queue-operation` / `enqueue`).
+///
+/// Claude Code records it nowhere else with its own text: it is delivered inside a later turn,
+/// usually reworded or merged. It is held back until the next real user prompt so that a
+/// delivery of the identical text as a normal record replaces it instead of adding a second hit.
+struct QueuedPrompt {
+    text: String,
+    timestamp: Option<String>,
+    session_id: Option<String>,
+    span: (u64, u64),
+}
+
+impl QueuedPrompt {
+    /// The record has no `uuid`; the id is derived from what identifies the prompt, so
+    /// re-reading a longer copy of the same file yields the same message.
+    fn native_id(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        for part in [
+            self.session_id.as_deref().unwrap_or(""),
+            self.timestamp.as_deref().unwrap_or(""),
+            self.text.as_str(),
+        ] {
+            hasher.update(&(part.len() as u64).to_le_bytes());
+            hasher.update(part.as_bytes());
+        }
+        format!("queued-{}", &hasher.finalize().to_hex()[..32])
+    }
+}
+
+/// Emits and clears the held-back queued prompts, in the order they were typed.
+fn emit_queued_prompts(
+    sink: &mut dyn CanonicalEventSink,
+    queued: &mut Vec<QueuedPrompt>,
+    seq: &mut u32,
+    report: &mut ParseReport,
+) -> Result<(), ProviderError> {
+    for prompt in queued.drain(..) {
+        sink.emit_message(MessageEvent {
+            session: None,
+            seq: *seq,
+            native_id: &prompt.native_id(),
+            parent_native_id: None,
+            role: "user",
+            text: &prompt.text,
+            timestamp: prompt.timestamp.as_deref(),
+            is_sidechain: false,
+            span: Some(prompt.span),
+        })
+        .map_err(|e| ProviderError::StructuralFatal(e.to_string()))?;
+        *seq += 1;
+        report.committed += 1;
+    }
+    Ok(())
 }
 
 /// 一次尚未配对到结果的工具调用（设计 R5/R6：跨消息按 `tool_use_id` 配对）。
@@ -752,7 +820,9 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 "`type:\"system\"` event records carry their body on a top-level `content` key \
                  rather than inside `message`, so they are not surfaced as canonical messages",
                 "`attachment` records (harness-injected context such as output styles, \
-                 reminders, listings and hook output) are not surfaced as canonical messages",
+                 reminders, listings and hook output) are not surfaced as canonical messages; \
+                 a `queued_command` attachment repeats a prompt that is indexed from its \
+                 `queue-operation` record",
             ],
         )
     }
@@ -909,6 +979,9 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         let mut seq: u32 = 0;
         // 工具活动观察（设计 R1-R6）：按 `tool_use_id` 跨消息配对的待决调用。
         let mut pending_calls: Vec<PendingToolCall> = Vec::new();
+        let mut queued: Vec<QueuedPrompt> = Vec::new();
+        // Latest custom title per `sessionId` (None: the record carried no id).
+        let mut custom_titles: Vec<(Option<String>, String)> = Vec::new();
 
         while let Some(line) = lines.next_record()? {
             // BoundedLineReader already stripped \n/\r and the first-line BOM; spans
@@ -990,6 +1063,49 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                 }
             }
 
+            match rec.r#type.as_str() {
+                "queue-operation" => {
+                    if let Ok(operation) = serde_json::from_str::<QueueOperationLine>(parse_line)
+                        && operation.operation.as_deref() == Some("enqueue")
+                        && let Some(text) = operation.content
+                        && !text.trim().is_empty()
+                    {
+                        if let Some(kind) = claude_user_noise_kind(text.trim()) {
+                            report.diagnostics.push(format!(
+                                "line {}: queued prompt with injected noise envelope ({kind}), skipped",
+                                line_no + 1
+                            ));
+                            continue;
+                        }
+                        queued.push(QueuedPrompt {
+                            text,
+                            timestamp: rec.timestamp.clone(),
+                            session_id: rec.session_id.clone(),
+                            span: (start, end),
+                        });
+                    }
+                    continue;
+                }
+                "custom-title" => {
+                    if let Ok(title) = serde_json::from_str::<CustomTitleLine>(parse_line)
+                        && let Some(title) = title
+                            .custom_title
+                            .map(|title| title.trim().to_string())
+                            .filter(|title| !title.is_empty())
+                    {
+                        match custom_titles
+                            .iter_mut()
+                            .find(|(session_id, _)| *session_id == rec.session_id)
+                        {
+                            Some(entry) => entry.1 = title,
+                            None => custom_titles.push((rec.session_id.clone(), title)),
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
             // 非对话记录（工具结果、summary 等）不产生 Canonical 消息，静默略过。
             if !is_conversational(&rec) {
                 continue;
@@ -1026,6 +1142,21 @@ impl ProviderAdapter for ClaudeCodeAdapter {
                     line_no + 1
                 ));
                 continue;
+            }
+            // A real prompt closes the queue: a queued prompt it repeats verbatim is its
+            // delivery (kept as this record), the others were typed before it.
+            if role == "user"
+                && !rec.is_meta
+                && !msg.content.blocks().iter().any(|b| b.kind == "tool_result")
+                && !body.trim().is_empty()
+            {
+                if let Some(delivered) = queued
+                    .iter()
+                    .position(|prompt| prompt.text.trim() == body.trim())
+                {
+                    queued.remove(delivered);
+                }
+                emit_queued_prompts(sink, &mut queued, &mut seq, &mut report)?;
             }
             // `isMeta` records are generated/copied by Claude Code. Real corpus
             // copies retain one UUID but report different top-level timestamps,
@@ -1082,11 +1213,18 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             }
         }
 
+        emit_queued_prompts(sink, &mut queued, &mut seq, &mut report)?;
+
         // 文件末尾仍未配对的调用：以 Unknown 状态如实上报（设计 R4.3）。
         for call in &pending_calls {
             emit_unpaired_activity(sink, call)
                 .map_err(|e| ProviderError::StructuralFatal(e.to_string()))?;
         }
+
+        report.session_title = custom_titles
+            .iter()
+            .find(|(session_id, _)| session_id.is_none() || *session_id == report.session_native_id)
+            .map(|(_, title)| title.clone());
 
         // 多会话诊断（PRD R3.1）：单文件=单会话。同一文件出现多个不同 sessionId
         // 时不得静默折叠——报告数量与前若干 id，归属保持首个会话不变。
@@ -2081,6 +2219,190 @@ mod tests {
             "{:?}",
             report.diagnostics
         );
+    }
+
+    fn user_record(uuid: &str, text: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"uuid\":\"{uuid}\",\"sessionId\":\"sess-q\",\"timestamp\":\"2026-08-14T01:00:00.000Z\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n"
+        )
+    }
+
+    fn tool_result_record(uuid: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"uuid\":\"{uuid}\",\"sessionId\":\"sess-q\",\"timestamp\":\"2026-08-14T01:00:03.000Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"output\"}}]}}}}\n"
+        )
+    }
+
+    fn enqueue_record(timestamp: &str, text: &str) -> String {
+        format!(
+            "{{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"timestamp\":\"{timestamp}\",\"sessionId\":\"sess-q\",\"content\":\"{text}\"}}\n"
+        )
+    }
+
+    fn parse_text(input: &str) -> (CollectingSink, ParseReport) {
+        let mut sink = CollectingSink::default();
+        let report = ClaudeCodeAdapter::new()
+            .parse(input.as_bytes(), &mut sink)
+            .unwrap();
+        (sink, report)
+    }
+
+    #[test]
+    fn queued_prompt_is_indexed_once_as_a_user_message() {
+        let input = format!(
+            "{}{}{}{}",
+            user_record("u1", "first prompt"),
+            enqueue_record("2026-08-14T01:00:01.000Z", "typed while working"),
+            "{\"type\":\"queue-operation\",\"operation\":\"dequeue\",\"timestamp\":\"2026-08-14T01:00:02.000Z\",\"sessionId\":\"sess-q\"}\n",
+            user_record("u2", "second prompt"),
+        );
+        let (sink, report) = parse_text(&input);
+        let texts: Vec<&str> = sink.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["first prompt", "typed while working", "second prompt"]
+        );
+        let queued = &sink.messages[1];
+        assert_eq!(queued.role, "user");
+        assert_eq!(
+            queued.timestamp.as_deref(),
+            Some("2026-08-14T01:00:01.000Z")
+        );
+        assert!(queued.native_id.starts_with("queued-"));
+        assert_eq!(
+            sink.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(report.committed, 3);
+        assert_eq!(report.skipped, 0);
+    }
+
+    #[test]
+    fn queued_prompt_delivered_verbatim_is_not_indexed_twice() {
+        let input = format!(
+            "{}{}{}{}",
+            user_record("u1", "first prompt"),
+            enqueue_record("2026-08-14T01:00:01.000Z", "typed while working"),
+            tool_result_record("r1"),
+            user_record("u2", "typed while working"),
+        );
+        let (sink, _) = parse_text(&input);
+        let found: Vec<&str> = sink
+            .messages
+            .iter()
+            .filter(|m| m.text == "typed while working")
+            .map(|m| m.native_id.as_str())
+            .collect();
+        assert_eq!(found, vec!["u2"], "the delivered record is the one kept");
+    }
+
+    #[test]
+    fn a_tool_result_does_not_close_the_queue() {
+        let input = format!(
+            "{}{}{}",
+            enqueue_record("2026-08-14T01:00:01.000Z", "typed while working"),
+            tool_result_record("r1"),
+            user_record("u2", "typed while working"),
+        );
+        let (sink, _) = parse_text(&input);
+        let count = sink
+            .messages
+            .iter()
+            .filter(|m| m.text == "typed while working")
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn queued_prompt_without_a_later_prompt_is_flushed_at_the_end() {
+        let input = format!(
+            "{}{}",
+            user_record("u1", "first prompt"),
+            enqueue_record("2026-08-14T01:00:01.000Z", "last words"),
+        );
+        let (sink, _) = parse_text(&input);
+        let texts: Vec<&str> = sink.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, vec!["first prompt", "last words"]);
+    }
+
+    #[test]
+    fn queued_prompt_id_is_stable_and_depends_on_its_content() {
+        let build = |text: &str| {
+            format!(
+                "{}{}",
+                user_record("u1", "first prompt"),
+                enqueue_record("2026-08-14T01:00:01.000Z", text)
+            )
+        };
+        let (first, _) = parse_text(&build("one"));
+        let (again, _) = parse_text(&format!("{}{}", build("one"), user_record("u9", "later")));
+        let (other, _) = parse_text(&build("two"));
+        assert_eq!(first.messages[1].native_id, again.messages[1].native_id);
+        assert_ne!(first.messages[1].native_id, other.messages[1].native_id);
+    }
+
+    #[test]
+    fn queue_operations_other_than_enqueue_add_no_messages() {
+        let input = format!(
+            "{}{}{}",
+            user_record("u1", "first prompt"),
+            "{\"type\":\"queue-operation\",\"operation\":\"remove\",\"timestamp\":\"2026-08-14T01:00:01.000Z\",\"sessionId\":\"sess-q\",\"content\":\"removed text\",\"reason\":\"absorbed_mid_turn\"}\n",
+            "{\"type\":\"queue-operation\",\"operation\":\"popAll\",\"timestamp\":\"2026-08-14T01:00:02.000Z\",\"sessionId\":\"sess-q\",\"content\":\"popped text\"}\n",
+        );
+        let (sink, report) = parse_text(&input);
+        assert_eq!(sink.messages.len(), 1);
+        assert_eq!(report.skipped, 0);
+    }
+
+    #[test]
+    fn queued_prompt_with_an_injected_envelope_is_skipped() {
+        let input = format!(
+            "{}{}",
+            user_record("u1", "first prompt"),
+            enqueue_record(
+                "2026-08-14T01:00:01.000Z",
+                "<system-reminder>injected</system-reminder>"
+            ),
+        );
+        let (sink, report) = parse_text(&input);
+        assert_eq!(sink.messages.len(), 1);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("queued prompt with injected noise envelope")),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn custom_title_becomes_the_session_title_and_the_latest_wins() {
+        let title = |value: &str| {
+            format!(
+                "{{\"type\":\"custom-title\",\"customTitle\":\"{value}\",\"sessionId\":\"sess-q\"}}\n"
+            )
+        };
+        let input = format!(
+            "{}{}{}",
+            title("first name"),
+            user_record("u1", "first prompt"),
+            title("  renamed  ")
+        );
+        let (sink, report) = parse_text(&input);
+        assert_eq!(report.session_title.as_deref(), Some("renamed"));
+        assert_eq!(sink.messages.len(), 1);
+    }
+
+    #[test]
+    fn custom_title_of_another_session_is_not_taken() {
+        let input = format!(
+            "{}{}",
+            user_record("u1", "first prompt"),
+            "{\"type\":\"custom-title\",\"customTitle\":\"foreign\",\"sessionId\":\"other\"}\n"
+        );
+        let (_, report) = parse_text(&input);
+        assert_eq!(report.session_title, None);
     }
 
     #[test]

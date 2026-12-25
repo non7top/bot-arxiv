@@ -378,6 +378,72 @@ fn human_search_shows_antigravity_workspace_and_prompt_title() {
 }
 
 #[test]
+fn claude_queued_prompt_is_searchable_once_and_custom_title_names_the_session() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("claude-queue.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let project = sb.home.join(".claude").join("projects").join("demo");
+    std::fs::create_dir_all(&project).expect("create claude project root");
+    let sid = "22222222-2222-4222-8222-222222222222";
+    let user = |uuid: &str, parent: &str, second: u32, text: &str| {
+        format!(
+            r#"{{"type":"user","uuid":"{uuid}","parentUuid":{parent},"sessionId":"{sid}","timestamp":"2026-08-14T01:00:0{second}.000Z","cwd":"C:/dev/first-run","message":{{"role":"user","content":"{text}"}}}}"#
+        )
+    };
+    let transcript = project.join(format!("{sid}.jsonl"));
+    let body = [
+        user("11111111-1111-4111-8111-111111111111", "null", 0, "first prompt"),
+        format!(
+            r#"{{"type":"queue-operation","operation":"enqueue","timestamp":"2026-08-14T01:00:01.000Z","sessionId":"{sid}","content":"queuedneedle typed mid turn"}}"#
+        ),
+        format!(
+            r#"{{"type":"queue-operation","operation":"dequeue","timestamp":"2026-08-14T01:00:02.000Z","sessionId":"{sid}"}}"#
+        ),
+        format!(r#"{{"type":"custom-title","customTitle":"Named by the user","sessionId":"{sid}"}}"#),
+        user(
+            "33333333-3333-4333-8333-333333333333",
+            r#""11111111-1111-4111-8111-111111111111""#,
+            3,
+            "second prompt",
+        ),
+    ]
+    .join("\n");
+    std::fs::write(&transcript, format!("{body}\n")).expect("write transcript");
+
+    let synced = sb.run(&[
+        "--db",
+        &db_s,
+        "--robot",
+        "sync",
+        &transcript.to_string_lossy(),
+    ]);
+    assert!(
+        synced.status.success(),
+        "stdout={} stderr={}",
+        stdout(&synced),
+        stderr(&synced)
+    );
+
+    let queued: i64 = rusqlite::Connection::open(&db)
+        .expect("open db")
+        .query_row(
+            "SELECT COUNT(*) FROM catalog WHERE id LIKE 'msg_v1_queued-%'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count queued prompts");
+    assert_eq!(queued, 1, "the queued prompt is one message");
+
+    let out = sb.run(&["--db", &db_s, "search", "queuedneedle"]);
+    assert!(out.status.success(), "stderr={}", stderr(&out));
+    let text = stdout(&out);
+    // The table cuts the title; the first prompt would show "first promp" instead.
+    assert!(text.contains("Named by th"), "{text}");
+    assert!(!text.contains("first promp"), "{text}");
+}
+
+#[test]
 fn antigravity_transcript_and_transcript_full_index_each_step_once() {
     let sb = Sandbox::new();
     let db = sb.dir.path().join("agy-dup.db");
