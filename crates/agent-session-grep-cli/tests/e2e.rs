@@ -5247,8 +5247,8 @@ fn golden_broken_line_syncs_with_visible_diagnostic() {
 
 #[test]
 fn fatal_source_rejection_reports_line_numbers_and_repair_direction() {
-    // R2.2：超过 probe 容忍度的结构性破损必须失败；错误不能只说 provider
-    // 未识别，而要保留行号和修复方向。
+    // R2.2: a source where no line parses must fail; the error must keep the line
+    // numbers and the repair direction, not only say that no provider recognized it.
     let (dir, db) = temp_db("fatal-line-detail");
     let fixture = dir.path().join("fatal-lines.jsonl");
     std::fs::write(
@@ -5258,7 +5258,7 @@ fn fatal_source_rejection_reports_line_numbers_and_repair_direction() {
             "bad two\n",
             "bad three\n",
             "bad four\n",
-            r#"{"type":"user","uuid":"fatal-valid","message":{"role":"user","content":"kept only as probe evidence"}}"#,
+            "bad five",
         ),
     )
     .expect("write fatal fixture");

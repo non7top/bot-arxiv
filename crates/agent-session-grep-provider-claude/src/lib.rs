@@ -20,9 +20,6 @@ const VARIANT_ID: &str = "claude-code/jsonl-v1";
 
 /// probe 判定用的样本窗口大小（前 N 个非空行，RFC-0002 §7 bounded）。
 const SAMPLE_LINE_LIMIT: usize = 16;
-/// 样本窗口内容忍的未解析行数上限：≤ 此值只把置信度降一档并继续（解析阶段
-/// 对破损行逐行跳过并给出诊断），超过才整源拒绝（PRD R2.1）。
-const SAMPLE_BROKEN_TOLERANCE: usize = 3;
 /// 拒绝/诊断消息中列出的行号条数上限（bounded detail）。
 const BAD_LINE_LIST_LIMIT: usize = 5;
 /// 多会话诊断中列出的 session id 条数上限（bounded detail）。
@@ -886,12 +883,12 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             }
         }
 
-        // A few unparsed lines inside the sample (<= tolerance and at least one parseable line) are no reason to reject
-        // the whole source: continue with confidence lowered one level - the parse stage skips those lines one by one and
-        // reports diagnostics (PRD R2.1). Above the tolerance, or with no parsed line at all (the whole file is garbage
-        // rather than a "transcript with broken lines") -> reject the whole source; the error carries line locators and a repair direction (PRD R2.2).
+        // Unparsed sample lines are no reason to reject the source while at least one line parses: continue with confidence
+        // lowered one level - the parse stage skips those lines one by one and reports diagnostics (PRD R2.1). With no parsed
+        // line at all (the whole file is garbage rather than a "transcript with broken lines") -> reject the whole source;
+        // the error carries line locators and a repair direction (PRD R2.2).
         if !bad_lines.is_empty() {
-            if bad_lines.len() > SAMPLE_BROKEN_TOLERANCE || json_lines == 0 {
+            if json_lines == 0 {
                 return Err(ProviderError::AmbiguousVariant(format!(
                     "not line-delimited JSON of supported records: {}/{} sampled lines parsed. {}",
                     json_lines,
@@ -901,7 +898,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
             }
             let bad_nos: Vec<usize> = bad_lines.iter().map(|(no, _)| *no).collect();
             unmatched.push(format!(
-                "line(s) {} did not parse - within the sample tolerance (<={SAMPLE_BROKEN_TOLERANCE}), confidence lowered by one level",
+                "line(s) {} did not parse, confidence lowered by one level",
                 list_line_nos(&bad_nos)
             ));
         }
@@ -1488,9 +1485,9 @@ mod tests {
     }
 
     #[test]
-    fn probe_tolerates_broken_line_within_tolerance() {
-        // 1 non-JSON line <= tolerance (3): no whole-source rejection, confidence lowered by one level
-        // (High -> Low when nothing is broken), and the tolerance evidence is kept (PRD R2.1).
+    fn probe_tolerates_a_broken_line() {
+        // 1 non-JSON line: no whole-source rejection, confidence lowered by one level
+        // (High -> Low when nothing is broken), and the downgrade evidence is kept (PRD R2.1).
         let input = format!(
             "{}\nthis is not json\n{}",
             SAMPLE.lines().next().unwrap(),
@@ -1499,23 +1496,29 @@ mod tests {
         let r = ClaudeCodeAdapter::new().probe(input.as_bytes()).unwrap();
         assert_eq!(r.confidence, Confidence::Low);
         assert!(
-            r.unmatched_evidence.iter().any(|e| e.contains("tolerance")),
-            "unmatched evidence should explain the tolerance downgrade: {:?}",
+            r.unmatched_evidence
+                .iter()
+                .any(|e| e.contains("did not parse")),
+            "unmatched evidence should explain the downgrade: {:?}",
             r.unmatched_evidence
         );
     }
 
     #[test]
-    fn probe_tolerates_up_to_three_broken_lines() {
-        // 恰好 3 条破损行 + 至少一条可解析行 → 仍在容忍度内，不拒绝。
-        let input = "bad one\nbad two\nbad three\n".to_string() + SAMPLE.lines().next().unwrap();
+    fn probe_accepts_many_broken_lines_while_one_line_parses() {
+        // 4 broken lines + one parseable line: the source is not refused, confidence drops one level.
+        let input = format!(
+            "bad one\nbad two\nbad three\nbad four\n{}",
+            SAMPLE.lines().next().unwrap()
+        );
         let r = ClaudeCodeAdapter::new().probe(input.as_bytes()).unwrap();
-        assert_eq!(r.confidence, Confidence::Low); // would-be High → Low
+        assert_eq!(r.confidence, Confidence::Low); // would-be High -> Low
     }
 
     #[test]
-    fn probe_tolerates_shape_mismatch_line_within_tolerance() {
-        // shape 不符行同样计入容忍度：1 条合法 JSON 但结构不支持的行不整源拒绝。
+    fn probe_tolerates_a_shape_mismatch_line() {
+        // A line that is valid JSON with an unsupported shape counts as a broken line too:
+        // it does not reject the whole source.
         let input = format!(
             "{}\n{}\n{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":42}}}}",
             SAMPLE.lines().next().unwrap(),
@@ -1526,17 +1529,11 @@ mod tests {
     }
 
     #[test]
-    fn probe_rejects_broken_lines_beyond_tolerance_with_line_numbers() {
-        // 破损行数超过容忍度（4 > 3）：整源拒绝，错误携带"第 N 行"定位
-        // 与修复方向（PRD R2.2），绝不裸报。
-        let input = format!(
-            "{}\n{}\n{}\n{}\n{}",
-            "this is not json 1",
-            "this is not json 2",
-            "this is not json 3",
-            "this is not json 4",
-            SAMPLE.lines().next().unwrap(),
-        );
+    fn probe_rejects_a_source_where_no_line_parses_with_line_numbers() {
+        // No sampled line parses: whole-source rejection, the error carries "line N" locators
+        // and a repair direction (PRD R2.2), never a bare error.
+        let input =
+            "this is not json 1\nthis is not json 2\nthis is not json 3\nthis is not json 4";
         let err = ClaudeCodeAdapter::new()
             .probe(input.as_bytes())
             .unwrap_err();
