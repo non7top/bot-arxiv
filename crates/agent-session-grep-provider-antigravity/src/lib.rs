@@ -87,6 +87,9 @@ struct StepRecord {
     /// Only a string is read (error steps also carry other shapes).
     #[serde(default)]
     error: Option<serde_json::Value>,
+    /// Names of the fields the export cut short; only whether any is listed is used.
+    #[serde(default)]
+    truncated_fields: Option<serde_json::Value>,
 }
 
 /// One line of `history.jsonl`.
@@ -134,6 +137,14 @@ fn looks_like_history_record(value: &serde_json::Value) -> bool {
 }
 
 impl StepRecord {
+    /// True when the export lists at least one field it cut short.
+    fn has_cut_fields(&self) -> bool {
+        self.truncated_fields
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|fields| !fields.is_empty())
+    }
+
     /// The text that identifies a step across its truncated and full forms: the first of
     /// content, thinking and error that is not blank.
     fn primary_text(&self) -> &str {
@@ -461,6 +472,9 @@ impl ProviderAdapter for AntigravityAdapter {
                 continue;
             }
             let text = text.as_str();
+            if rec.has_cut_fields() {
+                report.truncated_fields += 1;
+            }
 
             let timestamp = rec.created_at.as_deref().filter(|t| is_rfc3339(t));
             // The id is only unique within one conversation: the composition root adds the
@@ -1048,6 +1062,22 @@ mod tests {
             step_ids(&format!("{full}\n")),
             step_ids(&format!("{cut}\n"))
         );
+    }
+
+    #[test]
+    fn steps_that_list_cut_fields_are_counted() {
+        let cut = r#"{"step_index":1,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-07-03T13:22:21Z","content":"a\n<truncated 4 chars>\nb","truncated_fields":["content"]}"#;
+        let empty_list = r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-07-03T13:22:22Z","content":"whole","truncated_fields":[]}"#;
+        let plain = r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-07-03T13:22:23Z","content":"whole too"}"#;
+        let mut sink = RecordingSink { events: Vec::new() };
+        let report = AntigravityAdapter::new()
+            .parse(
+                format!("{cut}\n{empty_list}\n{plain}\n").as_bytes(),
+                &mut sink,
+            )
+            .unwrap();
+        assert_eq!(report.committed, 3);
+        assert_eq!(report.truncated_fields, 1);
     }
 
     fn step_ids(transcript: &str) -> Vec<String> {

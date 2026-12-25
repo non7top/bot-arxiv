@@ -26,8 +26,8 @@ mod trace;
 mod tui;
 
 use agent_session_grep_adapters_sqlite::{
-    INDEX_PROJECTION_VERSION, PARSER_SEMANTIC_VERSION, SourceActivity, SourceBatch, SourceUsage,
-    SqliteStore, capture, open_snapshot_source, verify_snapshot,
+    INDEX_PROJECTION_VERSION, PARSER_SEMANTIC_VERSION, SourceActivity, SourceBatch, SourceFacts,
+    SourceUsage, SqliteStore, capture, open_snapshot_source, verify_snapshot,
 };
 use agent_session_grep_application::{
     App, AppError, AppRequest, AppResponse, ContextLevel, ResponseBudget, StagedBatch, Truncation,
@@ -2720,6 +2720,9 @@ fn dispatch(
             let partial_sources = store
                 .session_partial_source_count(&session_id)
                 .map_err(AppError::from)?;
+            let source_notes = store
+                .session_source_notes(&session_id)
+                .map_err(AppError::from)?;
             let app = resume_app(store);
             let response = app.handle(AppRequest::Context {
                 session_id,
@@ -2727,7 +2730,20 @@ fn dispatch(
                 level,
                 budget,
             })?;
-            let (outcome, data, page, mut warnings) = render(response);
+            let (outcome, mut data, page, mut warnings) = render(response);
+            if let Some(object) = data.as_object_mut() {
+                object.insert(
+                    "source_notes".into(),
+                    serde_json::json!({
+                        "sources": source_notes.sources,
+                        "recorded": source_notes.recorded,
+                        "skipped_records": source_notes.skipped_records,
+                        "truncated_fields": source_notes.truncated_fields,
+                        "duplicate_sources": source_notes.duplicate_sources,
+                        "partial_sources": partial_sources,
+                    }),
+                );
+            }
             if partial_sources > 0 {
                 warnings.push(format!(
                     "{partial_sources} source file(s) of this session were indexed with skipped \
@@ -3507,6 +3523,7 @@ fn stage_with_source(
                 report: ParseReport {
                     committed: 0,
                     skipped: 0,
+                    truncated_fields: 0,
                     diagnostics: Vec::new(),
                     session_native_id: None,
                     session_title: None,
@@ -4751,6 +4768,14 @@ fn staged_to_source_with_provider_namespace(
     })
 }
 
+fn source_facts_of(path: &str, staged: &StagedBatch) -> SourceFacts {
+    SourceFacts {
+        source_path: path.to_string(),
+        skipped_records: staged.report.skipped as u64,
+        truncated_fields: staged.report.truncated_fields as u64,
+    }
+}
+
 /// 读取原始 .jsonl 文件并 ingest：
 /// capture 快照 → stage（probe+缓冲 parse）→ verify 快照 → 单事务原子提交。
 ///
@@ -4841,6 +4866,9 @@ fn ingest_file(
     )?;
     let changed = store
         .commit_source_batches_if_changed(std::slice::from_ref(&source))
+        .map_err(ProtocolError::from)?;
+    store
+        .record_source_facts(&[source_facts_of(path, &staged)])
         .map_err(ProtocolError::from)?;
 
     let generation = store.active_generation().map_err(ProtocolError::from)?;
@@ -5013,6 +5041,7 @@ fn sync_files_inner(
     }
     let registered_providers = registered_provider_hints(store, paths)?;
     let mut sources = Vec::with_capacity(paths.len() + synthetic_batches.len());
+    let mut source_facts: Vec<SourceFacts> = Vec::new();
     let mut snapshots = Vec::with_capacity(paths.len());
     let mut message_count = 0usize;
     let mut skipped_count = 0usize;
@@ -5277,6 +5306,7 @@ fn sync_files_inner(
             if incomplete_providers.contains(&provider) {
                 source.relation_complete = false;
             }
+            source_facts.push(source_facts_of(path, staged));
             sources.push(source);
         } else if let Some(provider_id) = discovered_provider_ids.get(path) {
             provider_id_backfills.push((path.clone(), provider_id.clone()));
@@ -5305,6 +5335,10 @@ fn sync_files_inner(
         .commit_source_batches_if_changed(&sources)
         .map_err(ProtocolError::from)?;
     let trace_commit_ms = trace::elapsed(trace_commit);
+    source_facts.retain(|facts| !deferred_paths.contains(&facts.source_path));
+    store
+        .record_source_facts(&source_facts)
+        .map_err(ProtocolError::from)?;
     store
         .backfill_source_provider_ids(&provider_id_backfills)
         .map_err(ProtocolError::from)?;
@@ -5784,6 +5818,7 @@ mod tests {
             report: ParseReport {
                 committed,
                 skipped,
+                truncated_fields: 0,
                 diagnostics: if skipped == 0 {
                     Vec::new()
                 } else {

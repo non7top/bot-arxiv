@@ -273,6 +273,47 @@ test('context policy changes reload and closing prevents context or preview resu
   assert.ok(!p.nodes.get('results').children[0].className.includes('active'));
 });
 
+test('source notes list what the sources left out, show unrecorded files and hide when there is nothing', async () => {
+  const p = await page();
+  await search(p);
+  p.nodes.get('results').children[0].dispatch('click');
+  const noted = contextBody('noted');
+  noted.data.source_notes = { sources: 3, recorded: 2, skipped_records: 4, truncated_fields: 5,
+    duplicate_sources: 1, partial_sources: 1 };
+  p.request('/api/context?').resolve(noted);
+  await flush();
+  const notes = p.nodes.get('sourceNotes');
+  assert.equal(notes.hidden, false);
+  assert.deepEqual(notes.children.map(chip => chip.textContent), [
+    '4 records skipped in the source files',
+    '5 records have fields cut short by the export',
+    '1 duplicate source files left out (same content, indexed once)',
+    'not recorded for 1 of 3 source files (scanned before these facts were kept)',
+  ]);
+  assert.match(notes.children[3].className, /muted/);
+
+  p.nodes.get('contextPolicy').value = 'full';
+  p.nodes.get('contextPolicy').dispatch('change');
+  const clean = contextBody('clean');
+  clean.data.source_notes = { sources: 1, recorded: 1, skipped_records: 0, truncated_fields: 0,
+    duplicate_sources: 0, partial_sources: 0 };
+  p.pending.at(-1).resolve(clean);
+  await flush();
+  assert.equal(notes.hidden, true);
+  assert.equal(notes.children.length, 0);
+
+  p.nodes.get('contextPolicy').value = 'recent';
+  p.nodes.get('contextPolicy').dispatch('change');
+  const partial = contextBody('partial');
+  partial.data.source_notes = { sources: 1, recorded: 0, skipped_records: 0, truncated_fields: 0,
+    duplicate_sources: 0, partial_sources: 1 };
+  p.pending.at(-1).resolve(partial);
+  await flush();
+  assert.match(notes.children[0].textContent, /^1 source files had skipped records$/);
+  p.nodes.get('closeContext').dispatch('click');
+  assert.equal(notes.hidden, true);
+});
+
 test('an old unauthorized response cannot discard a newly accepted token', async () => {
   const p = await page();
   p.nodes.get('query').value = 'old';

@@ -215,6 +215,11 @@ input[type="number"] { width: 76px; }
 .msg.assistant .msg-body { background: transparent; border: 1px solid var(--line); }
 .msg-head .btn { height: 22px; padding: 0 7px; font: 11px var(--sans); }
 .find-count { font: 11px var(--mono); color: var(--text-mute); min-width: 4.5em; }
+.source-notes { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 16px 0; }
+.source-notes[hidden] { display: none; }
+.note-chip { padding: 2px 9px; border: 1px solid var(--line-strong); border-radius: 999px;
+  color: var(--text-dim); font-size: 0.72rem; line-height: 1.5; }
+.note-chip.muted { border-style: dashed; color: var(--text-mute); }
 .msg.found { outline: 1px dashed var(--line-strong); outline-offset: 4px; border-radius: var(--radius-md); }
 .msg.found.current { outline: 2px solid var(--accent); }
 .msg.collapsed .msg-body { max-height: 12em; overflow: hidden;
@@ -363,6 +368,7 @@ pre.preview { margin: 0 16px 20px; max-height: 40vh; overflow: auto; padding: 12
         <strong data-i18n="emptyTitle"></strong>
         <span data-i18n="emptyBody"></span>
       </div>
+      <div id="sourceNotes" class="source-notes" role="note" hidden></div>
       <div id="contextFeedback" class="feedback context-feedback" role="status" aria-live="polite" aria-atomic="true"></div>
       <div id="contextMessages" class="chat" aria-live="polite" aria-busy="false"></div>
       <pre id="previewOutput" class="preview" hidden></pre>
@@ -437,6 +443,11 @@ const I18N = {
     linkSet: '已写入地址栏',
     expand: '展开',
     collapse: '收起',
+    noteSkipped: '源文件中有 {n} 条记录被跳过',
+    notePartial: '{n} 个源文件含被跳过的记录',
+    noteTruncated: '{n} 条记录的部分字段在导出时已被截断',
+    noteDuplicates: '{n} 个内容重复的源文件已忽略(只索引一次)',
+    noteUnrecorded: '{total} 个源文件中有 {n} 个没有记录(扫描时尚未统计这些事实)',
     retrievalMode: '检索模式:',
     allProviders: '全部来源',
     policyMainline: '主线',
@@ -514,6 +525,11 @@ const I18N = {
     linkSet: 'in address bar',
     expand: 'expand',
     collapse: 'collapse',
+    noteSkipped: '{n} records skipped in the source files',
+    notePartial: '{n} source files had skipped records',
+    noteTruncated: '{n} records have fields cut short by the export',
+    noteDuplicates: '{n} duplicate source files left out (same content, indexed once)',
+    noteUnrecorded: 'not recorded for {n} of {total} source files (scanned before these facts were kept)',
     retrievalMode: 'retrieval_mode:',
     allProviders: 'All providers',
     policyMainline: 'Mainline',
@@ -1036,6 +1052,7 @@ async function refreshContext() {
   const session = activeSession;
   const container = document.getElementById('contextMessages');
   clear(container);
+  renderSourceNotes(null);
   container.setAttribute('aria-busy', 'true');
   setFeedback('context', 'contextLoading');
   try {
@@ -1111,6 +1128,7 @@ async function refreshContext() {
       focusNode.scrollIntoView({ block: 'center' });
     }
     runFind(false);
+    renderSourceNotes(payload(body).source_notes);
     setFeedback('context', '', (body.warnings || []).join(' '));
   } catch (error) {
     if (!currentRequest('context', controller) || activeSession !== session || error.name === 'AbortError' || error.message === 'unauthorized') return;
@@ -1122,6 +1140,30 @@ async function refreshContext() {
       container.setAttribute('aria-busy', 'false');
     }
   }
+}
+
+/* What the source files of this session left out. Facts kept only for the files
+   scanned since they were tracked; the rest are shown as unrecorded, never as zero. */
+function renderSourceNotes(notes) {
+  const box = document.getElementById('sourceNotes');
+  clear(box);
+  const chips = [];
+  if (notes && notes.sources > 0) {
+    if (notes.skipped_records > 0) chips.push([t('noteSkipped', { n: notes.skipped_records }), false]);
+    else if (notes.partial_sources > 0) chips.push([t('notePartial', { n: notes.partial_sources }), false]);
+    if (notes.truncated_fields > 0) chips.push([t('noteTruncated', { n: notes.truncated_fields }), false]);
+    if (notes.duplicate_sources > 0) chips.push([t('noteDuplicates', { n: notes.duplicate_sources }), false]);
+    if (notes.recorded < notes.sources) {
+      chips.push([t('noteUnrecorded', { n: notes.sources - notes.recorded, total: notes.sources }), true]);
+    }
+  }
+  for (const [label, muted] of chips) {
+    const chip = document.createElement('span');
+    chip.className = muted ? 'note-chip muted' : 'note-chip';
+    text(chip, label);
+    box.appendChild(chip);
+  }
+  box.hidden = chips.length === 0;
 }
 
 /* Long messages (tool output, file dumps) start collapsed; the whole text is in
@@ -1211,6 +1253,7 @@ function closeContext() {
   document.getElementById('detailEmpty').hidden = false;
   clear(document.getElementById('contextMessages'));
   document.getElementById('contextMessages').setAttribute('aria-busy', 'false');
+  renderSourceNotes(null);
   runFind(false);
   document.getElementById('previewOutput').hidden = true;
   clear(document.getElementById('previewOutput'));

@@ -1348,6 +1348,28 @@ pub struct SourceBatch {
     pub resume_claims: Vec<SourceResumeClaim>,
 }
 
+/// What the latest scan of one source left out (schema v22).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFacts {
+    pub source_path: String,
+    /// Records the parser skipped (bad JSON, over the record limit, ...).
+    pub skipped_records: u64,
+    /// Records in which the provider's own export had cut a field.
+    pub truncated_fields: u64,
+}
+
+/// What the source files behind one session left out. `recorded` of the `sources` files have
+/// facts; the rest were scanned before facts were kept and count as unknown, not as zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionSourceNotes {
+    pub sources: u64,
+    pub recorded: u64,
+    pub skipped_records: u64,
+    pub truncated_fields: u64,
+    /// Source files whose bytes were the same as another file of the session; indexed once.
+    pub duplicate_sources: u64,
+}
+
 /// 一条锚定在稳定消息上的工具活动（v12）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceActivity {
@@ -2086,6 +2108,9 @@ impl SqliteStore {
         if current < 21 {
             Self::migrate_v20_to_v21(conn)?;
         }
+        if current < 22 {
+            Self::migrate_v21_to_v22(conn)?;
+        }
         Ok(())
     }
 
@@ -2818,6 +2843,45 @@ impl SqliteStore {
         tx.commit().map_err(backend)
     }
 
+    /// Add the v22 per-source parse facts to `source_scans` (additive, non-destructive).
+    ///
+    /// `skipped_records` and `truncated_fields` count what the last scan of the source left
+    /// out. NULL means unknown: rows written before this version stay NULL until the source is
+    /// scanned again, and every commit of a source resets them until its facts are recorded.
+    /// The step is safe to run when the columns already exist.
+    fn migrate_v21_to_v22(conn: &Connection) -> PortResult<()> {
+        Self::migrate_v21_to_v22_inner(conn, false)
+    }
+
+    fn migrate_v21_to_v22_inner(conn: &Connection, inject_failure: bool) -> PortResult<()> {
+        let tx = conn.unchecked_transaction().map_err(backend)?;
+        let existing = tx
+            .prepare("PRAGMA table_info(source_scans)")
+            .map_err(backend)?
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(backend)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(backend)?;
+        for column in ["skipped_records", "truncated_fields"] {
+            if !existing.iter().any(|name| name == column) {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE source_scans ADD COLUMN {column} INTEGER;"
+                ))
+                .map_err(backend)?;
+            }
+        }
+        tx.execute_batch("PRAGMA user_version = 22;")
+            .map_err(backend)?;
+
+        if inject_failure {
+            return Err(PortError::Backend(
+                "injected v21-to-v22 migration failure".into(),
+            ));
+        }
+
+        tx.commit().map_err(backend)
+    }
+
     /// True when no derived FTS projection row exists（`fts` 与 `session_fts`
     /// 都为空）：此时不存在任何旧变换写下的词元，投影版本可无条件标记为当前。
     fn index_projection_is_empty_in_tx(conn: &Connection) -> PortResult<bool> {
@@ -3476,6 +3540,80 @@ impl SqliteStore {
         };
         tx.commit().map_err(backend)?;
         Ok(changed)
+    }
+
+    /// Record what the latest scan of each source left out. Call after the batch that
+    /// carried the sources is committed: every commit resets the facts to unknown, so a
+    /// crash in between leaves them unknown, never stale.
+    pub fn record_source_facts(&self, facts: &[SourceFacts]) -> PortResult<()> {
+        if facts.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.borrow_mut();
+        let tx = conn.transaction().map_err(backend)?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE source_scans
+                     SET skipped_records = ?2, truncated_fields = ?3
+                     WHERE source_path = ?1",
+                )
+                .map_err(backend)?;
+            for fact in facts {
+                stmt.execute(rusqlite::params![
+                    fact.source_path,
+                    i64::try_from(fact.skipped_records).unwrap_or(i64::MAX),
+                    i64::try_from(fact.truncated_fields).unwrap_or(i64::MAX),
+                ])
+                .map_err(backend)?;
+            }
+        }
+        tx.commit().map_err(backend)
+    }
+
+    /// What the source files behind one session left out, summed over those files. A file
+    /// shared with other sessions counts in full for each of them.
+    pub fn session_source_notes(&self, session_id: &StableId) -> PortResult<SessionSourceNotes> {
+        let conn = self.conn.borrow();
+        let sources = Self::relation_sources_for_session(&conn, session_id.as_str())?;
+        let mut notes = SessionSourceNotes {
+            sources: sources.len() as u64,
+            ..SessionSourceNotes::default()
+        };
+        for source_path in &sources {
+            let facts: (Option<i64>, Option<i64>) = conn
+                .query_row(
+                    "SELECT skipped_records, truncated_fields FROM source_scans
+                     WHERE source_path = ?1",
+                    [source_path],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(backend)?
+                .unwrap_or((None, None));
+            if let (Some(skipped), Some(truncated)) = facts {
+                notes.recorded += 1;
+                notes.skipped_records += u64::try_from(skipped).unwrap_or(0);
+                notes.truncated_fields += u64::try_from(truncated).unwrap_or(0);
+            }
+        }
+        // A copy of a file with the same bytes shares its document: it adds no message.
+        let duplicates: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) - COUNT(DISTINCT document_id) FROM (
+                     SELECT claims.source_path AS source_path,
+                            placements.document_id AS document_id
+                     FROM source_placement_membership AS claims
+                     JOIN message_placements AS placements
+                       ON placements.placement_id = claims.placement_id
+                     WHERE placements.session_id = ?1
+                     GROUP BY claims.source_path, placements.document_id)",
+                [session_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(backend)?;
+        notes.duplicate_sources = u64::try_from(duplicates).unwrap_or(0);
+        Ok(notes)
     }
 
     /// 列出指定路径中缺少完整 relation marker 的源。
@@ -7566,7 +7704,9 @@ impl SqliteStore {
                      len_bytes = excluded.len_bytes,
                      fingerprint = excluded.fingerprint,
                      provider_id = COALESCE(excluded.provider_id, source_scans.provider_id),
-                     parser_version = excluded.parser_version",
+                     parser_version = excluded.parser_version,
+                     skipped_records = NULL,
+                     truncated_fields = NULL",
                 rusqlite::params![
                     &source.source_path,
                     unix_ms()?,
@@ -9121,7 +9261,10 @@ pub const INDEX_PROJECTION_VERSION: u32 = 2;
 /// time. `fts_ids` gains `text_hash` (the "is this source current" comparison)
 /// and an index on `fts_rowid` (search joins `fts_ids` to `fts` by rowid). The
 /// migration rewrites the index from the catalog.
-pub const SCHEMA_VERSION: i64 = 21;
+///
+/// v22: `source_scans` gains nullable `skipped_records` and `truncated_fields` (NULL means
+/// unknown): what the last scan of each source left out, read by the session source notes.
+pub const SCHEMA_VERSION: i64 = 22;
 
 impl CatalogStore for SqliteStore {
     fn get(&self, id: &StableId) -> PortResult<Option<Vec<u8>>> {
@@ -11746,7 +11889,7 @@ mod tests {
     fn schema_v10_creates_message_vec_table() {
         let store = SqliteStore::open_in_memory().unwrap();
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 21);
+        assert_eq!(SCHEMA_VERSION, 22);
         let conn = store.conn.borrow();
         let count: i64 = conn
             .query_row(
@@ -12082,6 +12225,89 @@ mod tests {
                 row.get(0)
             })
             .unwrap()
+    }
+
+    #[test]
+    fn source_facts_sum_per_session_reset_on_commit_and_count_duplicate_sources() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let message = sid(IdKind::Message, b"facts-message");
+        let session = sid(IdKind::Session, b"facts-session");
+        let document = sid(IdKind::Document, b"facts-document");
+        let make = |path: &str, body: &str, fingerprint: &str| {
+            let mut batch = source_batch(
+                path,
+                vec![
+                    typed_message_entry(&message, body),
+                    (
+                        session.clone(),
+                        br#"{"documents":[],"messages":[]}"#.to_vec(),
+                        String::new(),
+                    ),
+                    typed_document_entry(&document),
+                ],
+                vec![placement(&session, &document, &message, 0, false, None)],
+                Vec::new(),
+                true,
+            );
+            batch.len_bytes = Some(1);
+            batch.fingerprint = Some(fingerprint.into());
+            batch
+        };
+        let facts = |path: &str, skipped_records, truncated_fields| SourceFacts {
+            source_path: path.into(),
+            skipped_records,
+            truncated_fields,
+        };
+        let notes =
+            |recorded, skipped_records, truncated_fields, duplicate_sources| SessionSourceNotes {
+                sources: 2,
+                recorded,
+                skipped_records,
+                truncated_fields,
+                duplicate_sources,
+            };
+
+        store
+            .commit_source_batches_if_changed(&[
+                make("a.jsonl", "body", "fp"),
+                make("b.jsonl", "body", "fp"),
+            ])
+            .unwrap();
+        assert_eq!(
+            store.session_source_notes(&session).unwrap(),
+            notes(0, 0, 0, 1),
+            "no facts yet: unknown, and the second file is a duplicate of the first"
+        );
+
+        store
+            .record_source_facts(&[facts("a.jsonl", 3, 2)])
+            .unwrap();
+        assert_eq!(
+            store.session_source_notes(&session).unwrap(),
+            notes(1, 3, 2, 1)
+        );
+        store
+            .record_source_facts(&[facts("b.jsonl", 1, 0)])
+            .unwrap();
+        assert_eq!(
+            store.session_source_notes(&session).unwrap(),
+            notes(2, 4, 2, 1)
+        );
+
+        store
+            .commit_source_batches_if_changed(&[make("a.jsonl", "a longer body", "fp2")])
+            .unwrap();
+        assert_eq!(
+            store.session_source_notes(&session).unwrap(),
+            notes(1, 1, 0, 1),
+            "re-committing a source forgets its old facts"
+        );
+        assert_eq!(
+            store
+                .session_source_notes(&sid(IdKind::Session, b"no-such-session"))
+                .unwrap(),
+            SessionSourceNotes::default()
+        );
     }
 
     #[test]
@@ -13441,7 +13667,7 @@ mod tests {
 
         SqliteStore::migrate(&store.conn.borrow()).unwrap();
 
-        assert_eq!(store.schema_version().unwrap(), 21);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(fts_columns(&store.conn.borrow()), ["text"]);
         let stored_text: i64 = store
             .conn
@@ -13528,6 +13754,71 @@ mod tests {
 
         SqliteStore::migrate_v20_to_v21(&conn).unwrap();
         assert_eq!(fts_columns(&conn), ["text"]);
+    }
+
+    #[test]
+    fn v22_adds_the_source_fact_columns_to_a_v20_database_and_keeps_its_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_v6_schema(&conn);
+        SqliteStore::migrate_v6_to_v7(&conn).unwrap();
+        SqliteStore::migrate_v7_to_v8(&conn).unwrap();
+        SqliteStore::migrate_v8_to_v9(&conn).unwrap();
+        SqliteStore::migrate_v9_to_v10(&conn).unwrap();
+        SqliteStore::migrate_v10_to_v11(&conn).unwrap();
+        SqliteStore::migrate_v11_to_v12(&conn).unwrap();
+        SqliteStore::migrate_v12_to_v13(&conn).unwrap();
+        SqliteStore::migrate_v13_to_v14(&conn).unwrap();
+        SqliteStore::migrate_v14_to_v15(&conn).unwrap();
+        SqliteStore::migrate_v15_to_v16(&conn).unwrap();
+        SqliteStore::migrate_v16_to_v17(&conn).unwrap();
+        SqliteStore::migrate_v17_to_v18(&conn).unwrap();
+        SqliteStore::migrate_v18_to_v19(&conn).unwrap();
+        SqliteStore::migrate_v19_to_v20(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO source_scans(source_path, scanned_at_ms, len_bytes, fingerprint)
+             VALUES('old.jsonl', 5, 9, 'fp-old')",
+            [],
+        )
+        .unwrap();
+        let columns = |conn: &Connection| -> Vec<String> {
+            conn.prepare("PRAGMA table_info(source_scans)")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let version = |conn: &Connection| -> i64 {
+            conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap()
+        };
+
+        let error = SqliteStore::migrate_v21_to_v22_inner(&conn, true).unwrap_err();
+        assert!(
+            matches!(error, PortError::Backend(message) if message.contains("injected v21-to-v22"))
+        );
+        assert!(conn.is_autocommit());
+        assert!(!columns(&conn).contains(&"skipped_records".to_string()));
+        assert_eq!(version(&conn), 20);
+
+        SqliteStore::migrate_v21_to_v22(&conn).unwrap();
+        SqliteStore::migrate_v21_to_v22(&conn).unwrap();
+        let names = columns(&conn);
+        assert!(names.contains(&"skipped_records".to_string()));
+        assert!(names.contains(&"truncated_fields".to_string()));
+        assert_eq!(version(&conn), 22);
+        let (fingerprint, skipped, truncated): (String, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT fingerprint, skipped_records, truncated_fields FROM source_scans
+                 WHERE source_path = 'old.jsonl'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (fingerprint.as_str(), skipped, truncated),
+            ("fp-old", None, None)
+        );
     }
 
     #[test]
