@@ -32,8 +32,8 @@ use agent_session_grep_domain::{
 use agent_session_grep_ports::{
     CatalogEntry, CatalogStore, ContextGraphStore, ContextStats, MessageContextCandidate,
     PortError, PortResult, RepoTotals, ResumeClaimsStore, SearchFacets, SearchHit, SearchIndex,
-    SearchQuery, SemanticIndex, SessionResumeMetadata, SidechainFacet, SourcePlacement,
-    SourceResumeClaim, TOOL_ACTIVITY_TARGET_MAX_CHARS, UsageTotals,
+    SearchQuery, SemanticIndex, SessionActivity, SessionResumeMetadata, SidechainFacet,
+    SourcePlacement, SourceResumeClaim, TOOL_ACTIVITY_TARGET_MAX_CHARS, UsageTotals,
 };
 use relocation::{InstallationAssignment, RelocationManifest};
 use rusqlite::{Connection, OptionalExtension};
@@ -710,6 +710,15 @@ fn resume_claim_value(claim: &SourceResumeClaim) -> serde_json::Value {
         "original_working_directory_state": claim.original_working_directory_state,
         "pair_observed": claim.pair_observed,
     })
+}
+
+/// One derived `session_activity` row (schema v20).
+struct SessionActivityRow {
+    provider_id: Option<String>,
+    first_ts: Option<String>,
+    last_ts: Option<String>,
+    last_key: Option<Vec<u8>>,
+    message_count: i64,
 }
 
 /// 持久化的 resume claim 行（`source_session_resume_claims` 表，ADR-0009）。
@@ -2062,6 +2071,9 @@ impl SqliteStore {
         if current < 19 {
             Self::migrate_v18_to_v19(conn)?;
         }
+        if current < 20 {
+            Self::migrate_v19_to_v20(conn)?;
+        }
         // 不随 user_version 门控：旧 v7 库（本列存在前建成的）打开时同样需要。
         Self::ensure_fts_ids_rowid(conn)?;
         Ok(())
@@ -2665,6 +2677,76 @@ impl SqliteStore {
         if inject_failure {
             return Err(PortError::Backend(
                 "injected v18-to-v19 migration failure".into(),
+            ));
+        }
+
+        tx.commit().map_err(backend)
+    }
+
+    /// Fill `session_activity` for every Session already in the catalog.
+    fn backfill_session_activity(conn: &Connection) -> PortResult<()> {
+        // The timestamp key function is normally registered after migration.
+        Self::register_scalar_functions(conn)?;
+        let sessions: Vec<String> = conn
+            .prepare("SELECT id FROM catalog WHERE id LIKE 'ses_v1_%' ORDER BY id")
+            .map_err(backend)?
+            .query_map([], |row| row.get(0))
+            .map_err(backend)?
+            .collect::<Result<_, _>>()
+            .map_err(backend)?;
+        for session in sessions {
+            if let Some(activity) = Self::session_activity_facts(conn, &session)? {
+                conn.execute(
+                    "INSERT OR REPLACE INTO session_activity(
+                         session_wire, provider_id, first_ts, last_ts, last_key, message_count
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        session,
+                        activity.provider_id,
+                        activity.first_ts,
+                        activity.last_ts,
+                        activity.last_key,
+                        activity.message_count
+                    ],
+                )
+                .map_err(backend)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Add the v20 `session_activity` projection (additive, non-destructive).
+    ///
+    /// One row per canonical Session: provider, first and last message timestamp,
+    /// the last timestamp as a sortable key, and the message count. Existing sessions are
+    /// backfilled in the same transaction; later the row is derived in the same batch as
+    /// `session_titles`. A missing row means unknown. `user_version = 20` is set in the
+    /// same transaction as the DDL.
+    fn migrate_v19_to_v20(conn: &Connection) -> PortResult<()> {
+        Self::migrate_v19_to_v20_inner(conn, false)
+    }
+
+    fn migrate_v19_to_v20_inner(conn: &Connection, inject_failure: bool) -> PortResult<()> {
+        let tx = conn.unchecked_transaction().map_err(backend)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_activity (
+                 session_wire  TEXT PRIMARY KEY,
+                 provider_id   TEXT,
+                 first_ts      TEXT,
+                 last_ts       TEXT,
+                 last_key      BLOB,
+                 message_count INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS session_activity_last
+             ON session_activity(last_key);
+             PRAGMA user_version = 20;",
+        )
+        .map_err(backend)?;
+        Self::backfill_session_activity(&tx)?;
+
+        if inject_failure {
+            return Err(PortError::Backend(
+                "injected v19-to-v20 migration failure".into(),
             ));
         }
 
@@ -6757,6 +6839,78 @@ impl SqliteStore {
         }
     }
 
+    /// Derive the `session_activity` row of one Session from its placements: the provider
+    /// of its first document, the earliest and latest parseable message timestamp, and the
+    /// number of distinct messages. `None` when the session has no placements.
+    fn session_activity_facts(
+        conn: &Connection,
+        session_wire: &str,
+    ) -> PortResult<Option<SessionActivityRow>> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT mp.message_id,
+                        CASE WHEN json_valid(msg.payload)
+                             THEN json_extract(msg.payload, '$.timestamp') END,
+                        asg_instant_sort_key(
+                            CASE WHEN json_valid(msg.payload)
+                                 THEN json_extract(msg.payload, '$.timestamp') END)
+                 FROM message_placements mp
+                 JOIN catalog msg ON msg.id = mp.message_id
+                 WHERE mp.session_id = ?1",
+            )
+            .map_err(backend)?;
+        let rows = stmt
+            .query_map([session_wire], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            })
+            .map_err(backend)?;
+        let mut messages = BTreeSet::new();
+        let mut first: Option<(Vec<u8>, String)> = None;
+        let mut last: Option<(Vec<u8>, String)> = None;
+        for row in rows {
+            let (message_id, timestamp, key) = row.map_err(backend)?;
+            messages.insert(message_id);
+            let (Some(timestamp), Some(key)) = (timestamp, key) else {
+                continue;
+            };
+            if first.as_ref().is_none_or(|(current, _)| key < *current) {
+                first = Some((key.clone(), timestamp.clone()));
+            }
+            if last.as_ref().is_none_or(|(current, _)| key > *current) {
+                last = Some((key, timestamp));
+            }
+        }
+        if messages.is_empty() {
+            return Ok(None);
+        }
+        let provider_id: Option<String> = conn
+            .query_row(
+                "SELECT CASE WHEN json_valid(doc.payload)
+                             THEN json_extract(doc.payload, '$.provider') END
+                 FROM message_placements mp
+                 JOIN catalog doc ON doc.id = mp.document_id
+                 WHERE mp.session_id = ?1
+                 ORDER BY mp.document_id
+                 LIMIT 1",
+                [session_wire],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(backend)?
+            .flatten();
+        Ok(Some(SessionActivityRow {
+            provider_id,
+            first_ts: first.map(|(_, timestamp)| timestamp),
+            last_key: last.as_ref().map(|(key, _)| key.clone()),
+            last_ts: last.map(|(_, timestamp)| timestamp),
+            message_count: messages.len() as i64,
+        }))
+    }
+
     fn rebuild_session_search_row_in_tx(
         tx: &rusqlite::Transaction<'_>,
         session_wire: &str,
@@ -6803,6 +6957,29 @@ impl SqliteStore {
             )
             .map_err(backend)?;
         }
+        // Activity projection (schema v20): same derivation batch; no row when the
+        // session is gone or has no placements.
+        tx.execute(
+            "DELETE FROM session_activity WHERE session_wire = ?1",
+            [session_wire],
+        )
+        .map_err(backend)?;
+        if let Some(activity) = Self::session_activity_facts(tx, session_wire)? {
+            tx.execute(
+                "INSERT INTO session_activity(
+                     session_wire, provider_id, first_ts, last_ts, last_key, message_count
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    session_wire,
+                    activity.provider_id,
+                    activity.first_ts,
+                    activity.last_ts,
+                    activity.last_key,
+                    activity.message_count
+                ],
+            )
+            .map_err(backend)?;
+        }
         // repo identity 投影（schema v16）：与 session_fts/session_titles
         // 同一派生批次。先删旧行，派生成功才写新行；session 已退役（不
         // 在 catalog）、claim 缺失/冲突、门禁不满足或 git 检测失败 →
@@ -6844,6 +7021,8 @@ impl SqliteStore {
         tx.execute("DELETE FROM session_fts_ids", [])
             .map_err(backend)?;
         tx.execute("DELETE FROM session_titles", [])
+            .map_err(backend)?;
+        tx.execute("DELETE FROM session_activity", [])
             .map_err(backend)?;
         if repo_identity == RepoIdentityRebuild::Rederive {
             tx.execute("DELETE FROM session_repo_slugs", [])
@@ -8864,7 +9043,7 @@ pub const INDEX_PROJECTION_VERSION: u32 = 2;
 /// 未决行（building/search_built/cleanup_pending）的明细永久保留；旧行迁移时
 /// 回填 `full`，未知格式 fail-closed。catalog/FTS/关系与活跃 generation 水位、
 /// 恢复/重放/冲突检测语义都不因 compact 改变。
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 
 impl CatalogStore for SqliteStore {
     fn get(&self, id: &StableId) -> PortResult<Option<Vec<u8>>> {
@@ -9006,6 +9185,82 @@ impl CatalogStore for SqliteStore {
             .iter()
             .map(|id| slugs.get(id.as_str()).cloned())
             .collect())
+    }
+
+    fn list_session_activity(
+        &self,
+        filters: &agent_session_grep_ports::SearchFilters,
+        offset: usize,
+        limit: usize,
+    ) -> PortResult<Vec<SessionActivity>> {
+        let conn = self.conn.borrow();
+        let mut sql = String::from(
+            "SELECT c.id, a.provider_id, a.first_ts, a.last_ts, a.message_count
+             FROM catalog c
+             LEFT JOIN session_activity a ON a.session_wire = c.id
+             WHERE c.id LIKE 'ses_v1_%'",
+        );
+        let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if !filters.providers.is_empty() {
+            sql.push_str(" AND a.provider_id IN (");
+            for (index, provider) in filters.providers.iter().enumerate() {
+                if index != 0 {
+                    sql.push(',');
+                }
+                params.push(Box::new(provider.as_str()));
+                sql.push_str(&format!("?{}", params.len()));
+            }
+            sql.push(')');
+        }
+        for (instant, operator) in [(filters.since, ">="), (filters.until, "<")] {
+            if let Some(instant) = instant {
+                params.push(Box::new(instant.sort_key().to_vec()));
+                sql.push_str(&format!(" AND a.last_key {operator} ?{}", params.len()));
+            }
+        }
+        if let Some(repo) = &filters.repo {
+            params.push(Box::new(repo.clone()));
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM session_repo_slugs rs
+                   WHERE rs.session_wire = c.id AND rs.repo_slug = ?{})",
+                params.len()
+            ));
+        }
+        params.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
+        sql.push_str(&format!(
+            " ORDER BY a.last_key IS NULL, a.last_key DESC, c.id LIMIT ?{}",
+            params.len()
+        ));
+        params.push(Box::new(i64::try_from(offset).unwrap_or(i64::MAX)));
+        sql.push_str(&format!(" OFFSET ?{}", params.len()));
+        let mut stmt = conn.prepare(&sql).map_err(backend)?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(params.iter().map(|param| param.as_ref())),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                    ))
+                },
+            )
+            .map_err(backend)?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            let (wire, provider_id, first_timestamp, last_timestamp, count) =
+                row.map_err(backend)?;
+            sessions.push(SessionActivity {
+                session_id: Self::stable_id_from_store(&conn, &wire)?,
+                provider_id,
+                first_timestamp,
+                last_timestamp,
+                message_count: count.and_then(|count| u64::try_from(count).ok()),
+            });
+        }
+        Ok(sessions)
     }
 
     fn count(&self) -> PortResult<u64> {
@@ -11412,7 +11667,7 @@ mod tests {
     fn schema_v10_creates_message_vec_table() {
         let store = SqliteStore::open_in_memory().unwrap();
         assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 19);
+        assert_eq!(SCHEMA_VERSION, 20);
         let conn = store.conn.borrow();
         let count: i64 = conn
             .query_row(
@@ -12998,6 +13253,167 @@ mod tests {
             .unwrap();
         assert_eq!(format, JOURNAL_DETAIL_FORMAT_FULL);
         assert!(summary.is_none());
+    }
+
+    #[test]
+    fn injected_v19_to_v20_failure_rolls_back_the_activity_projection() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_v6_schema(&conn);
+        SqliteStore::migrate_v6_to_v7(&conn).unwrap();
+        SqliteStore::migrate_v7_to_v8(&conn).unwrap();
+        SqliteStore::migrate_v8_to_v9(&conn).unwrap();
+        SqliteStore::migrate_v9_to_v10(&conn).unwrap();
+        SqliteStore::migrate_v10_to_v11(&conn).unwrap();
+        SqliteStore::migrate_v11_to_v12(&conn).unwrap();
+        SqliteStore::migrate_v12_to_v13(&conn).unwrap();
+        SqliteStore::migrate_v13_to_v14(&conn).unwrap();
+        SqliteStore::migrate_v14_to_v15(&conn).unwrap();
+        SqliteStore::migrate_v15_to_v16(&conn).unwrap();
+        SqliteStore::migrate_v16_to_v17(&conn).unwrap();
+        SqliteStore::migrate_v17_to_v18(&conn).unwrap();
+        SqliteStore::migrate_v18_to_v19(&conn).unwrap();
+
+        let error = SqliteStore::migrate_v19_to_v20_inner(&conn, true).unwrap_err();
+        assert!(
+            matches!(error, PortError::Backend(message) if message.contains("injected v19-to-v20"))
+        );
+        assert!(conn.is_autocommit());
+        let table_count = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'session_activity'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(table_count(&conn), 0, "the failed step leaves no table");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 19);
+
+        SqliteStore::migrate_v19_to_v20(&conn).unwrap();
+        assert_eq!(table_count(&conn), 1);
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 20);
+    }
+
+    #[test]
+    fn session_activity_orders_by_last_activity_and_unknown_never_matches_a_filter() {
+        use agent_session_grep_ports::{SearchFilters, SearchInstant};
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut batches = Vec::new();
+        let mut sessions = Vec::new();
+        for (name, stamps) in [
+            ("old", ["2026-08-10T01:00:00Z", "2026-08-10T02:00:00Z"]),
+            ("new", ["2026-08-14T01:00:00Z", "2026-08-14T03:00:00Z"]),
+        ] {
+            let session = sid(IdKind::Session, format!("activity-{name}").as_bytes());
+            let document = sid(IdKind::Document, format!("activity-doc-{name}").as_bytes());
+            let first = sid(IdKind::Message, format!("activity-{name}-1").as_bytes());
+            let second = sid(IdKind::Message, format!("activity-{name}-2").as_bytes());
+            let timestamped = |message: &StableId, stamp: &str| {
+                let payload = format!(
+                    r#"{{"role":"user","text":"{name} text","timestamp":"{stamp}","session":"{}"}}"#,
+                    session.as_str()
+                );
+                (
+                    message.clone(),
+                    payload.into_bytes(),
+                    format!("{name} text"),
+                )
+            };
+            let mut document_entry = typed_document_entry(&document);
+            document_entry.1 = format!(
+                r#"{{"provider":"claude-code","variant":"v","fingerprint":"{name}","len":1}}"#
+            )
+            .into_bytes();
+            batches.push(source_batch(
+                &format!("activity-{name}.jsonl"),
+                vec![
+                    timestamped(&first, stamps[0]),
+                    timestamped(&second, stamps[1]),
+                    (
+                        session.clone(),
+                        session_payload(document.as_str(), &[first.as_str(), second.as_str()]),
+                        String::new(),
+                    ),
+                    document_entry,
+                ],
+                vec![
+                    placement(&session, &document, &first, 0, false, Some((0, 4))),
+                    placement(&session, &document, &second, 1, false, Some((5, 9))),
+                ],
+                Vec::new(),
+                true,
+            ));
+            sessions.push(session);
+        }
+        store.commit_source_batches_if_changed(&batches).unwrap();
+
+        let listed = store
+            .list_session_activity(&SearchFilters::EMPTY, 0, 10)
+            .unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].session_id, sessions[1], "newest activity first");
+        assert_eq!(
+            listed[0].last_timestamp.as_deref(),
+            Some("2026-08-14T03:00:00Z")
+        );
+        assert_eq!(
+            listed[0].first_timestamp.as_deref(),
+            Some("2026-08-14T01:00:00Z")
+        );
+        assert_eq!(listed[0].message_count, Some(2));
+        assert_eq!(listed[0].provider_id.as_deref(), Some("claude-code"));
+
+        let since = SearchFilters {
+            since: Some(SearchInstant::from_unix_millis(1_786_492_800_000)),
+            ..SearchFilters::default()
+        };
+        let recent = store.list_session_activity(&since, 0, 10).unwrap();
+        assert_eq!(recent.len(), 1, "2026-08-12 cut-off keeps one session");
+        assert_eq!(recent[0].session_id, sessions[1]);
+        let paged = store
+            .list_session_activity(&SearchFilters::EMPTY, 1, 10)
+            .unwrap();
+        assert_eq!(paged.len(), 1);
+        assert_eq!(paged[0].session_id, sessions[0]);
+
+        // The migration step backfills sessions that are already in the catalog.
+        {
+            let conn = store.conn.borrow();
+            conn.execute_batch("DROP TABLE session_activity; PRAGMA user_version = 19;")
+                .unwrap();
+            SqliteStore::migrate_v19_to_v20(&conn).unwrap();
+        }
+        let backfilled = store
+            .list_session_activity(&SearchFilters::EMPTY, 0, 10)
+            .unwrap();
+        assert_eq!(backfilled, listed);
+
+        // A session without a projection row is listed last with unknown facts and
+        // never matches a time filter.
+        store
+            .conn
+            .borrow()
+            .execute("DELETE FROM session_activity", [])
+            .unwrap();
+        let unknown = store
+            .list_session_activity(&SearchFilters::EMPTY, 0, 10)
+            .unwrap();
+        assert_eq!(unknown.len(), 2);
+        assert!(unknown.iter().all(|row| row.last_timestamp.is_none()
+            && row.message_count.is_none()
+            && row.provider_id.is_none()));
+        assert!(
+            store
+                .list_session_activity(&since, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -17539,6 +17955,7 @@ mod tests {
             "session_fts_ids",
             "session_titles",
             "session_repo_slugs",
+            "session_activity",
         ] {
             let exists: i64 = conn
                 .query_row(

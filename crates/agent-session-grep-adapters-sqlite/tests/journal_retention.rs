@@ -13,7 +13,7 @@
 
 use agent_session_grep_adapters_sqlite::{
     JOURNAL_COMPACTION_FIELDS, JOURNAL_DETAIL_FORMAT_AGGREGATED_V1, JOURNAL_DETAIL_FORMAT_FULL,
-    SourceBatch, SqliteStore,
+    SCHEMA_VERSION, SourceBatch, SqliteStore,
 };
 use agent_session_grep_domain::{IdKind, MessagePlacement, StableId};
 use agent_session_grep_ports::{CatalogStore, PortError, SearchIndex};
@@ -660,13 +660,13 @@ fn legacy_v18_rows_migrate_read_and_compact() {
         )
         .unwrap();
     }
-    // 读打开不做迁移（版本门 fail-closed）；写打开走到 v19，旧行按 full 回填。
+    // 读打开不做迁移（版本门 fail-closed）；write open migrates to the current version, old rows are backfilled as full。
     assert!(matches!(
         SqliteStore::open(&db_arg),
         Err(PortError::SchemaIncompatible(_))
     ));
     let store = SqliteStore::open_for_write(&db_arg).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 19);
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
     let operation_id = identity_before[0].1.clone();
     let legacy = store.index_batch(&operation_id).unwrap().unwrap();
     assert_eq!(legacy.detail_format, JOURNAL_DETAIL_FORMAT_FULL);

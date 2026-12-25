@@ -91,6 +91,20 @@ pub struct CatalogEntry {
     pub payload: Vec<u8>,
 }
 
+/// Activity facts of one Session from the `session_activity` projection.
+///
+/// Every field except `session_id` is `None` when the projection has no row for the
+/// session (a catalog migrated from an older schema until the next sync or rebuild):
+/// unknown is not zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionActivity {
+    pub session_id: StableId,
+    pub provider_id: Option<String>,
+    pub first_timestamp: Option<String>,
+    pub last_timestamp: Option<String>,
+    pub message_count: Option<u64>,
+}
+
 /// 目录存储端口：规范化实体的持久化目录（对应 SQLite catalog）。
 ///
 /// 只暴露按 StableId 存取及稳定排序列表；全文查询能力由 SearchIndex 承担。
@@ -136,6 +150,38 @@ pub trait CatalogStore {
     /// 默认空实现：无 repo 投影的存储对每个 id 返回 `None`，保持与条目数对齐。
     fn session_repo_slugs(&self, session_ids: &[StableId]) -> PortResult<Vec<Option<String>>> {
         Ok(session_ids.iter().map(|_| None).collect())
+    }
+
+    /// Sessions ordered by last activity (newest first, sessions without activity facts
+    /// last, wire id ascending as tie-break), restricted by `filters` and paged by
+    /// `offset`/`limit`. The filters are applied in the store so that paging stays exact.
+    /// A filter on the provider, the time range or the repo never matches a session whose
+    /// projection row is missing (unknown does not match).
+    ///
+    /// Default: only unfiltered listing, in wire id order without activity facts.
+    fn list_session_activity(
+        &self,
+        filters: &SearchFilters,
+        offset: usize,
+        limit: usize,
+    ) -> PortResult<Vec<SessionActivity>> {
+        if !filters.is_empty() {
+            return Err(PortError::InvalidRequest(
+                "this catalog store cannot filter the session list".into(),
+            ));
+        }
+        Ok(self
+            .list_sessions(offset.saturating_add(limit))?
+            .into_iter()
+            .skip(offset)
+            .map(|entry| SessionActivity {
+                session_id: entry.id,
+                provider_id: None,
+                first_timestamp: None,
+                last_timestamp: None,
+                message_count: None,
+            })
+            .collect())
     }
 
     /// Catalog 当前实体总数（status/doctor 使用）。
@@ -899,6 +945,14 @@ impl<T: CatalogStore + ?Sized> CatalogStore for &T {
     }
     fn session_repo_slugs(&self, session_ids: &[StableId]) -> PortResult<Vec<Option<String>>> {
         (**self).session_repo_slugs(session_ids)
+    }
+    fn list_session_activity(
+        &self,
+        filters: &SearchFilters,
+        offset: usize,
+        limit: usize,
+    ) -> PortResult<Vec<SessionActivity>> {
+        (**self).list_session_activity(filters, offset, limit)
     }
     fn count(&self) -> PortResult<u64> {
         (**self).count()
