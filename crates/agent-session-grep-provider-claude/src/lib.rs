@@ -451,7 +451,7 @@ impl RawBlock {
         };
         if let Some(input) = &self.input {
             let mut strings = Vec::new();
-            collect_input_strings(input, &mut strings);
+            agent_session_grep_ports::collect_json_strings(input, &mut strings);
             for value in strings {
                 // The summary already shows an untruncated target.
                 if target.as_deref() == Some(value.trim()) {
@@ -462,24 +462,6 @@ impl RawBlock {
             }
         }
         Some(text)
-    }
-}
-
-/// Every non-blank string in a tool input, depth first in the input's own key order.
-fn collect_input_strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
-    match value {
-        serde_json::Value::String(text) if !text.trim().is_empty() => out.push(text),
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_input_strings(item, out);
-            }
-        }
-        serde_json::Value::Object(fields) => {
-            for field in fields.values() {
-                collect_input_strings(field, out);
-            }
-        }
-        _ => {}
     }
 }
 

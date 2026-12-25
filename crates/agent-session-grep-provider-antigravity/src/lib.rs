@@ -8,9 +8,11 @@
 //! `status`, `created_at` (ISO-8601), plus optional `content`, `thinking`,
 //! and `tool_calls`.
 //!
-//! Only explicit user/model steps are conversational: `USER_EXPLICIT` maps
-//! to `user`, `MODEL` to `assistant`; SYSTEM steps (including
-//! CONVERSATION_HISTORY dumps) are never emitted as messages.
+//! `USER_EXPLICIT` maps to `user` and `MODEL` to `assistant`. The text of a step is its
+//! `content`, then `thinking`, then each entry of `tool_calls` (tool name and every string
+//! argument), then `error`. `SYSTEM_MESSAGE` and `ERROR_MESSAGE` steps (source `SYSTEM` or
+//! `SYSTEM_SDK`) become `system` messages. Other system steps (checkpoints, history dumps,
+//! rules, ephemeral messages) are not indexed; a diagnostic counts them by type.
 //!
 //! `transcript_full.jsonl` holds the same steps with long fields in full;
 //! `transcript.jsonl` keeps the first and last 2048 characters of such a field
@@ -70,6 +72,66 @@ struct StepRecord {
     content: Option<serde_json::Value>,
     #[serde(default)]
     thinking: Option<String>,
+    /// Only an array of `{name, args}` objects is read; any other shape adds no text.
+    #[serde(default)]
+    tool_calls: Option<serde_json::Value>,
+    /// Only a string is read (error steps also carry other shapes).
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
+impl StepRecord {
+    /// The text that identifies a step across its truncated and full forms: the first of
+    /// content, thinking and error that is not blank.
+    fn primary_text(&self) -> &str {
+        let content = self.content.as_ref().and_then(serde_json::Value::as_str);
+        let error = self.error.as_ref().and_then(serde_json::Value::as_str);
+        [content, self.thinking.as_deref(), error]
+            .into_iter()
+            .flatten()
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or("")
+    }
+
+    /// Searchable text of the step: content, thinking, each tool call (its name, then every
+    /// string argument) and the error, separated by blank lines. Empty when the step has none.
+    fn full_text(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let content = self.content.as_ref().and_then(serde_json::Value::as_str);
+        let error = self.error.as_ref().and_then(serde_json::Value::as_str);
+        for text in [content, self.thinking.as_deref()].into_iter().flatten() {
+            if !text.trim().is_empty() {
+                parts.push(text.to_string());
+            }
+        }
+        if let Some(calls) = self
+            .tool_calls
+            .as_ref()
+            .and_then(serde_json::Value::as_array)
+        {
+            for call in calls {
+                let mut lines: Vec<&str> = Vec::new();
+                if let Some(name) = call.get("name").and_then(serde_json::Value::as_str)
+                    && !name.trim().is_empty()
+                {
+                    lines.push(name);
+                }
+                if let Some(args) = call.get("args") {
+                    agent_session_grep_ports::collect_json_strings(args, &mut lines);
+                }
+                if !lines.is_empty() {
+                    parts.push(lines.join("\n"));
+                }
+            }
+        }
+        if let Some(error) = error
+            && !error.trim().is_empty()
+            && content != Some(error)
+        {
+            parts.push(error.to_string());
+        }
+        parts.join("\n\n")
+    }
 }
 
 impl ProviderAdapter for AntigravityAdapter {
@@ -83,7 +145,8 @@ impl ProviderAdapter for AntigravityAdapter {
             Some(1),
             &[
                 "session identity lives in the brain/<uuid> directory name, not in the transcript file; session_native_id is left unset",
-                "SYSTEM/CONVERSATION_HISTORY steps and tool activity are never emitted as messages",
+                "tool activity is not emitted as activities (they cannot anchor to a message); tool calls are part of the message text",
+                "system steps other than SYSTEM_MESSAGE and ERROR_MESSAGE (checkpoints, history dumps, rules, ephemeral messages) are not indexed",
             ],
         )
     }
@@ -194,6 +257,8 @@ impl ProviderAdapter for AntigravityAdapter {
 
         let mut report = ParseReport::default();
         let mut seq: u32 = 0;
+        // Steps that are not indexed, by `source/type`.
+        let mut left_out: std::collections::BTreeMap<String, u64> = Default::default();
 
         while let Some(line) = lines.next_record()? {
             // BoundedLineReader already stripped \n/\r and the first-line BOM; spans
@@ -224,39 +289,40 @@ impl ProviderAdapter for AntigravityAdapter {
                 }
             };
 
-            // Only explicit user/model steps are conversational; SYSTEM steps
-            // (context dumps, tool activity) are never user/assistant.
-            let role = match rec.source.as_deref() {
-                Some("USER_EXPLICIT") => "user",
-                Some("MODEL") => "assistant",
-                _ => continue,
+            // User and model steps are conversation. Of the system steps only system and
+            // error messages are indexed, as `system` messages that search hides unless asked.
+            let source = rec.source.as_deref().unwrap_or("");
+            let kind = rec.r#type.as_deref().unwrap_or("");
+            let role = match (source, kind) {
+                // Conversation-history steps are context dumps, not messages.
+                (_, "CONVERSATION_HISTORY") => {
+                    *left_out.entry(format!("{source}/{kind}")).or_default() += 1;
+                    continue;
+                }
+                ("USER_EXPLICIT", _) => "user",
+                ("MODEL", _) => "assistant",
+                ("SYSTEM" | "SYSTEM_SDK", "SYSTEM_MESSAGE" | "ERROR_MESSAGE") => "system",
+                _ => {
+                    *left_out.entry(format!("{source}/{kind}")).or_default() += 1;
+                    continue;
+                }
             };
-            // Conversation-history steps are context, not messages.
-            if rec.r#type.as_deref() == Some("CONVERSATION_HISTORY") {
+
+            let text = rec.full_text();
+            if text.is_empty() {
                 continue;
             }
-
-            let content = rec
-                .content
-                .as_ref()
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            let thinking = rec.thinking.as_deref().unwrap_or("");
-            let text = if !content.trim().is_empty() {
-                content
-            } else if !thinking.trim().is_empty() {
-                // Thinking-only MODEL steps still carry searchable reasoning.
-                thinking
-            } else {
-                continue;
-            };
+            let text = text.as_str();
 
             let timestamp = rec.created_at.as_deref().filter(|t| is_rfc3339(t));
             // The id is only unique within one conversation: the composition root adds the
             // conversation id, or drops it when there is none, which gives a document-scoped id.
+            // It hashes the primary field only: the other fields are cut too in the short form.
             let native_id = rec
                 .step_index
-                .map(|step| step_local_id(step, role, rec.created_at.as_deref(), text))
+                .map(|step| {
+                    step_local_id(step, role, rec.created_at.as_deref(), rec.primary_text())
+                })
                 .unwrap_or_default();
 
             sink.emit_message(MessageEvent {
@@ -273,6 +339,16 @@ impl ProviderAdapter for AntigravityAdapter {
             .map_err(|e| ProviderError::StructuralFatal(e.to_string()))?;
             seq += 1;
             report.committed += 1;
+        }
+
+        if !left_out.is_empty() {
+            let counts: Vec<String> = left_out
+                .iter()
+                .map(|(kind, count)| format!("{kind} x{count}"))
+                .collect();
+            report
+                .diagnostics
+                .push(format!("steps not indexed: {}", counts.join(", ")));
         }
 
         // The transcript has no session id field; identity lives in the
@@ -393,8 +469,11 @@ mod tests {
         .to_string()
     }
 
+    /// (seq, native id, role, text, timestamp)
+    type RecordedEvent = (u32, String, String, String, Option<String>);
+
     struct RecordingSink {
-        events: Vec<(u32, String, String, String, Option<String>)>,
+        events: Vec<RecordedEvent>,
     }
     impl CanonicalEventSink for RecordingSink {
         fn emit_message(
@@ -510,12 +589,111 @@ mod tests {
             sink.events[1].1
         );
         assert_eq!(sink.events[1].2, "assistant");
-        assert_eq!(sink.events[1].3, "plan accepted");
-        // SYSTEM steps never surface as user/assistant.
+        assert_eq!(sink.events[1].3, "plan accepted\n\ndraft plan\n\nview_file");
+        // A history dump is context, not a message, and is counted.
         assert!(sink.events.iter().all(|e| e.2 != "system"));
+        assert!(
+            report
+                .diagnostics
+                .contains(&"steps not indexed: SYSTEM/CONVERSATION_HISTORY x1".to_string()),
+            "{:?}",
+            report.diagnostics
+        );
         // Identity is not fabricated: no native id, limitation in diagnostics.
         assert!(report.session_native_id.is_none());
-        assert!(!report.diagnostics.is_empty());
+    }
+
+    fn parse_events(transcript: &str) -> (Vec<RecordedEvent>, ParseReport) {
+        let mut sink = RecordingSink { events: Vec::new() };
+        let report = AntigravityAdapter::new()
+            .parse(transcript.as_bytes(), &mut sink)
+            .unwrap();
+        (sink.events, report)
+    }
+
+    #[test]
+    fn a_model_step_keeps_content_thinking_and_every_tool_call_argument() {
+        let step = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-07-03T13:22:16Z","content":"answer text","thinking":"reasoning text","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo build --release","WaitMsBeforeAsync":500,"BypassSandbox":true}},{"name":"edit_file","args":{"Path":"src/a.rs","Edits":[{"Target":"old text","Replacement":"new text"}]}}]}"#;
+        let (events, _) = parse_events(&format!("{step}\n"));
+        assert_eq!(events.len(), 1);
+        let text = &events[0].3;
+        assert!(
+            text.starts_with("answer text\n\nreasoning text\n\nrun_command\n"),
+            "{text}"
+        );
+        for needle in [
+            "cargo build --release",
+            "edit_file",
+            "src/a.rs",
+            "old text",
+            "new text",
+        ] {
+            assert!(text.contains(needle), "{needle} missing from {text}");
+        }
+        assert!(!text.contains("500") && !text.contains("true"), "{text}");
+    }
+
+    #[test]
+    fn a_step_with_only_tool_calls_is_indexed() {
+        let step = r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-07-03T13:22:17Z","tool_calls":[{"name":"view_file","args":{"AbsolutePath":"/work/a.rs"}}]}"#;
+        let (events, report) = parse_events(&format!("{step}\n"));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].3, "view_file\n/work/a.rs");
+        assert_eq!(report.committed, 1);
+    }
+
+    #[test]
+    fn a_step_with_malformed_tool_calls_adds_no_text_and_is_not_an_error() {
+        let step = r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-07-03T13:22:18Z","content":"kept","tool_calls":"not a list"}"#;
+        let (events, report) = parse_events(&format!("{step}\n"));
+        assert_eq!(events[0].3, "kept");
+        assert_eq!(report.skipped, 0);
+    }
+
+    #[test]
+    fn system_and_error_messages_become_system_role_messages() {
+        let transcript = [
+            r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-07-03T13:22:14Z","content":"system notice"}"#,
+            r#"{"step_index":1,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-07-03T13:22:15Z","error":"quota exceeded"}"#,
+            r#"{"step_index":2,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-07-03T13:22:16Z","content":"failed to run","error":"failed to run"}"#,
+            r#"{"step_index":3,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-07-03T13:22:17Z","content":"sdk notice"}"#,
+            r#"{"step_index":4,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-07-03T13:22:18Z","content":"summary of earlier work"}"#,
+            r#"{"step_index":5,"source":"SYSTEM_SDK","type":"EPHEMERAL_MESSAGE","status":"DONE","created_at":"2026-07-03T13:22:19Z","content":"ephemeral"}"#,
+            r#"{"step_index":6,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-07-03T13:22:20Z","content":"another"}"#,
+        ]
+        .join("\n");
+        let (events, report) = parse_events(&format!("{transcript}\n"));
+        let seen: Vec<(&str, &str)> = events
+            .iter()
+            .map(|event| (event.2.as_str(), event.3.as_str()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("system", "system notice"),
+                ("system", "quota exceeded"),
+                ("system", "failed to run"),
+                ("system", "sdk notice"),
+            ]
+        );
+        assert!(
+            report.diagnostics.contains(
+                &"steps not indexed: SYSTEM/CHECKPOINT x2, SYSTEM_SDK/EPHEMERAL_MESSAGE x1"
+                    .to_string()
+            ),
+            "{:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_step_keeps_one_id_when_only_its_secondary_fields_are_cut() {
+        let full = r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-07-03T13:22:21Z","content":"same content","thinking":"long reasoning in full","tool_calls":[{"name":"run_command","args":{"CommandLine":"a very long command in full"}}]}"#;
+        let cut = r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-07-03T13:22:21Z","content":"same content","thinking":"long reasoning\n<truncated 4 chars>\nin full","tool_calls":[{"name":"run_command","args":{"CommandLine":"a very\n<truncated 9 chars>\nin full"}}],"truncated_fields":["thinking","tool_calls"]}"#;
+        assert_eq!(
+            step_ids(&format!("{full}\n")),
+            step_ids(&format!("{cut}\n"))
+        );
     }
 
     fn step_ids(transcript: &str) -> Vec<String> {

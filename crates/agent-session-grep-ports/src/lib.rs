@@ -676,6 +676,26 @@ pub fn extract_tool_activity_target(input: &serde_json::Value) -> Option<String>
     None
 }
 
+/// Every non-blank string in a JSON value, depth first in the value's own key order.
+///
+/// Used to put a whole tool call input into message text, so each argument is searchable.
+pub fn collect_json_strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(text) if !text.trim().is_empty() => out.push(text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for field in fields.values() {
+                collect_json_strings(field, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Codex `apply_patch` 封套里的首个受影响文件路径。
 ///
 /// 只在**首行恰为** `*** Begin Patch` 时解析（fail-closed：真实语料里有把补丁

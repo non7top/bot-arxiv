@@ -501,6 +501,75 @@ fn claude_tool_call_input_is_searchable_and_shown_in_full() {
 }
 
 #[test]
+fn antigravity_thinking_tool_calls_and_system_errors_are_searchable() {
+    let sb = Sandbox::new();
+    let db = sb.dir.path().join("agy-fields.db");
+    let db_s = db.to_string_lossy().into_owned();
+
+    let id = "11111111-2222-4333-8444-555555555555";
+    let logs = sb
+        .home
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&logs).expect("create antigravity logs dir");
+    let steps = [
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-08-14T01:00:00Z","content":"please build it"}"#,
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-08-14T01:00:01Z","content":"visibleanswerneedle","thinking":"hiddenreasoningneedle","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo build toolargneedle"}}]}"#,
+        r#"{"step_index":2,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-08-14T01:00:02Z","error":"quotaerrorneedle exceeded"}"#,
+    ];
+    let transcript = logs.join("transcript.jsonl");
+    std::fs::write(&transcript, format!("{}\n", steps.join("\n"))).expect("write transcript");
+
+    let synced = sb.run(&[
+        "--db",
+        &db_s,
+        "--robot",
+        "sync",
+        &transcript.to_string_lossy(),
+    ]);
+    assert!(
+        synced.status.success(),
+        "stdout={} stderr={}",
+        stdout(&synced),
+        stderr(&synced)
+    );
+
+    for needle in [
+        "visibleanswerneedle",
+        "hiddenreasoningneedle",
+        "toolargneedle",
+    ] {
+        let out = sb.run(&["--db", &db_s, "search", needle]);
+        assert!(out.status.success(), "stderr={}", stderr(&out));
+        assert!(
+            stdout(&out).contains("msg_v1_"),
+            "{needle}: {}",
+            stdout(&out)
+        );
+    }
+    // A system message is hidden unless asked for.
+    let hidden = sb.run(&["--db", &db_s, "search", "quotaerrorneedle"]);
+    assert!(
+        !stdout(&hidden).contains("msg_v1_"),
+        "system message leaked: {}",
+        stdout(&hidden)
+    );
+    let shown = sb.run(&[
+        "--db",
+        &db_s,
+        "search",
+        "--include-system",
+        "quotaerrorneedle",
+    ]);
+    assert!(shown.status.success(), "stderr={}", stderr(&shown));
+    assert!(stdout(&shown).contains("msg_v1_"), "{}", stdout(&shown));
+}
+
+#[test]
 fn antigravity_transcript_and_transcript_full_index_each_step_once() {
     let sb = Sandbox::new();
     let db = sb.dir.path().join("agy-dup.db");

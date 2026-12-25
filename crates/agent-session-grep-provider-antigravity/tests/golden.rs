@@ -137,10 +137,10 @@ fn golden_spans_slice_back_to_exact_source_lines() {
 fn tool_activity_stays_unsupported_because_activities_cannot_anchor() {
     // Pins both sides of tool_activity=Unsupported:
     // 1) the corpus does contain structured tool records (the `tool_calls` field of a step),
-    //    which the adapter ignores, so the format has tool records;
-    // 2) the adapter emits no activity. Messages now carry a step-local id (`step<N>-<hash>`,
+    //    so the format has tool records;
+    // 2) the adapter emits no activity. Messages carry a step-local id (`step<N>-<hash>`,
     //    prefixed with the conversation id by the CLI), so an anchor exists, but `tool_calls`
-    //    is not parsed into activities yet (issue 29). Re-evaluate the capability when it is.
+    //    only becomes message text, not an activity. Re-evaluate the capability when it does.
     let expected = golden::read_expected(EXPECTED_PATH);
     let bytes = golden::read_fixture_verified(FIXTURE_PATH, &expected);
     let (report, sink) = parse_fixture(&bytes);
