@@ -2677,6 +2677,9 @@ fn dispatch(
             let session_id = StableId::from_wire(wire)
                 .filter(|id| id.kind() == IdKind::Session)
                 .ok_or_else(|| CliError::usage(format!("not a valid session id: {wire}")))?;
+            let partial_sources = store
+                .session_partial_source_count(&session_id)
+                .map_err(AppError::from)?;
             let app = resume_app(store);
             let response = app.handle(AppRequest::Context {
                 session_id,
@@ -2684,7 +2687,14 @@ fn dispatch(
                 level,
                 budget,
             })?;
-            let (outcome, data, page, warnings) = render(response);
+            let (outcome, data, page, mut warnings) = render(response);
+            if partial_sources > 0 {
+                warnings.push(format!(
+                    "{partial_sources} source file(s) of this session were indexed with skipped \
+                     lines; the context is built from the lines that were read and may be \
+                     missing messages"
+                ));
+            }
             Ok(("context", outcome, data, page, warnings))
         }
         "status" => {

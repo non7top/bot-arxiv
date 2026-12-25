@@ -3498,22 +3498,50 @@ impl SqliteStore {
             )));
         }
         for source_path in sources {
-            let complete: bool = conn
-                .query_row(
-                    "SELECT EXISTS(
-                         SELECT 1 FROM source_relation_scans WHERE source_path = ?1
-                     )",
-                    [source_path],
-                    |row| row.get(0),
-                )
-                .map_err(backend)?;
-            if !complete {
+            // A source with recorded placements but no scan marker was indexed with skipped
+            // lines (or by a partial scan): its relations exist, minus the skipped parts.
+            // Only a source with no relations at all needs a re-ingest.
+            if !Self::has_relation_scan(conn, source_path)?
+                && !Self::has_recorded_placements(conn, source_path)?
+            {
                 return Err(PortError::SchemaIncompatible(format!(
                     "{subject} contextual relations are incomplete; re-ingest required"
                 )));
             }
         }
         Ok(())
+    }
+
+    fn has_relation_scan(conn: &Connection, source_path: &str) -> PortResult<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM source_relation_scans WHERE source_path = ?1)",
+            [source_path],
+            |row| row.get(0),
+        )
+        .map_err(backend)
+    }
+
+    fn has_recorded_placements(conn: &Connection, source_path: &str) -> PortResult<bool> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM source_placement_membership WHERE source_path = ?1)",
+            [source_path],
+            |row| row.get(0),
+        )
+        .map_err(backend)
+    }
+
+    /// How many sources of the session were indexed without a complete relation scan (lines
+    /// were skipped), so its context is built from the parts that exist.
+    pub fn session_partial_source_count(&self, session_id: &StableId) -> PortResult<usize> {
+        let conn = self.conn.borrow();
+        let sources = Self::relation_sources_for_session(&conn, session_id.as_str())?;
+        let mut partial = 0;
+        for source_path in &sources {
+            if !Self::has_relation_scan(&conn, source_path)? {
+                partial += 1;
+            }
+        }
+        Ok(partial)
     }
 
     /// 以 durable outbox 包裹一批 upsert，再原子提交 catalog + FTS + generation。
@@ -13715,7 +13743,7 @@ mod tests {
     }
 
     #[test]
-    fn every_contributing_source_must_be_relation_complete_before_context_reads() {
+    fn a_source_with_skipped_lines_still_serves_context_and_is_counted() {
         let store = SqliteStore::open_in_memory().unwrap();
         let session = sid(IdKind::Session, b"incomplete-context-session");
         let document_a = sid(IdKind::Document, b"complete-context-document");
@@ -13764,18 +13792,12 @@ mod tests {
         assert!(relation_complete_marker(&store, complete_source_path));
         assert!(!relation_complete_marker(&store, incomplete_source_path));
 
-        let session_error = store.load_session_graph(&session).unwrap_err();
-        assert!(
-            matches!(&session_error, PortError::SchemaIncompatible(message) if message.contains("re-ingest required"))
-        );
-        assert!(!session_error.to_string().contains(complete_source_path));
-        assert!(!session_error.to_string().contains(incomplete_source_path));
-
-        let message_error = store.message_contexts(&message_b).unwrap_err();
-        assert!(
-            matches!(&message_error, PortError::SchemaIncompatible(message) if message.contains("re-ingest required"))
-        );
-        assert!(!message_error.to_string().contains(incomplete_source_path));
+        // A source indexed with skipped lines still has its placements: the context is built
+        // from them and the incomplete source is counted for the caller's warning.
+        let partial_graph = store.load_session_graph(&session).unwrap();
+        assert_eq!(partial_graph.placements.len(), 2);
+        assert_eq!(store.session_partial_source_count(&session).unwrap(), 1);
+        assert_eq!(store.message_contexts(&message_b).unwrap().len(), 1);
 
         assert!(
             store
@@ -13783,6 +13805,7 @@ mod tests {
                 .unwrap()
         );
         assert!(relation_complete_marker(&store, incomplete_source_path));
+        assert_eq!(store.session_partial_source_count(&session).unwrap(), 0);
 
         let graph = store.load_session_graph(&session).unwrap();
         assert_eq!(graph.placements.len(), 2);
@@ -13796,6 +13819,37 @@ mod tests {
         assert_eq!(contexts.len(), 1);
         assert_eq!(contexts[0].session_id, session);
         assert_eq!(contexts[0].placement_ids, vec![placement_b.id.clone()]);
+    }
+
+    #[test]
+    fn a_source_with_no_recorded_relations_still_needs_a_reingest_before_context() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let session = sid(IdKind::Session, b"no-relations-session");
+        let document = sid(IdKind::Document, b"no-relations-document");
+        let message = sid(IdKind::Message, b"no-relations-message");
+        let source_path = "private-no-relations-source.jsonl";
+        store
+            .commit_source_batches_if_changed(&[source_batch(
+                source_path,
+                vec![
+                    typed_message_entry(&message, "legacy body"),
+                    (
+                        session.clone(),
+                        session_payload(document.as_str(), &[message.as_str()]),
+                        String::new(),
+                    ),
+                    typed_document_entry(&document),
+                ],
+                Vec::new(),
+                Vec::new(),
+                false,
+            )])
+            .unwrap();
+        let error = store.load_session_graph(&session).unwrap_err();
+        assert!(
+            matches!(&error, PortError::SchemaIncompatible(message) if message.contains("re-ingest required"))
+        );
+        assert!(!error.to_string().contains(source_path));
     }
 
     #[test]
