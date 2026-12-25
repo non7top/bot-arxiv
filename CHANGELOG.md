@@ -4,6 +4,16 @@ All notable changes to agent-session-grep are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0](https://github.com/non7top/bot-arxiv/compare/v0.2.0...v0.3.0) (2026-12-25)
+
+
+### Features
+
+* **antigravity:** index prompts from history.jsonl that no transcript holds ([72ca229](https://github.com/non7top/bot-arxiv/commit/72ca229726d3c3f66dfdd5a9bf7b890e9e5ed0a9))
+* **antigravity:** index slash commands, shell commands and conversation-less prompts from history.jsonl ([1b04c40](https://github.com/non7top/bot-arxiv/commit/1b04c40033da785280b4c80aced75750dec69d99))
+* **web:** find in a conversation, collapsible long messages, links to a message ([8829277](https://github.com/non7top/bot-arxiv/commit/8829277b6b24a32f85c1556d39768cbdccb0cf5b))
+* **web:** find in a conversation, collapsible long messages, links to a message ([9e70f86](https://github.com/non7top/bot-arxiv/commit/9e70f864400edf16d780bff0a88ffb1325566fdb))
+
 ## [0.2.0](https://github.com/non7top/bot-arxiv/compare/v0.1.0...v0.2.0) (2026-12-25)
 
 
