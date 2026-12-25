@@ -1046,7 +1046,8 @@ impl TempDb {
 fn open_readonly_from_bytes(bytes: &[u8]) -> Result<TempDb, ProviderError> {
     use std::io::Write;
 
-    let temp_path = std::env::temp_dir().join(format!("asg-hermes-{}.db", temp_file_suffix()));
+    let temp_path = agent_session_grep_ports::sqlite_scratch_dir()
+        .join(format!("asg-hermes-{}.db", temp_file_suffix()));
     let guard = TempDbGuard { path: temp_path };
     let mut file =
         std::fs::File::create(&guard.path).map_err(|error| ProviderError::Io(error.to_string()))?;

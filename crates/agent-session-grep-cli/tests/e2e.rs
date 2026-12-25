@@ -6256,6 +6256,34 @@ fn sync_discover_finds_sqlite_sourced_opencode() {
     );
 }
 
+#[test]
+fn sqlite_source_above_the_old_128_mib_cap_is_indexed() {
+    let (dir, db) = temp_db("opencode-above-old-cap");
+    let source = dir.path().join("opencode.db");
+    write_opencode_db(&source, "bigdbmarker hello");
+    let conn = Connection::open(&source).expect("reopen opencode fixture db");
+    let filler = 129_i64 * 1024 * 1024;
+    conn.execute_batch("CREATE TABLE filler (b BLOB);")
+        .expect("create filler table");
+    conn.execute(
+        "INSERT INTO filler VALUES (zeroblob(?1))",
+        rusqlite::params![filler],
+    )
+    .expect("insert filler");
+    conn.close().expect("close opencode fixture db");
+    assert!(std::fs::metadata(&source).unwrap().len() > 128 * 1024 * 1024);
+
+    let ingest = run(&db, &["ingest", &source.to_string_lossy()]);
+    assert!(ingest.status.success(), "{}", stdout(&ingest));
+    assert_eq!(parse_first_line(&ingest)["data"]["committed"], 1);
+    let search = run(&db, &["search", "bigdbmarker"]);
+    assert!(
+        stdout(&search).contains("msg_v1_"),
+        "search: {}",
+        stdout(&search)
+    );
+}
+
 /// R1 回归：整档源（SQLite / 整档 JSON / Markdown）的字节不是记录流。
 ///
 /// 旧的截断尾启发式对所有源做逐行 JSON 健康检查：改写后的整档源会被判成
