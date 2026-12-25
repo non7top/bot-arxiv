@@ -1268,7 +1268,7 @@ fn version_flag_prints_version_without_db() {
     // --version 不需要 --db：在 parse_db_flag 之前拦截。
     let out = run_bare(&["--version"]);
     assert!(out.status.success());
-    assert!(stdout(&out).contains("0.1.0"));
+    assert!(stdout(&out).contains(env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
