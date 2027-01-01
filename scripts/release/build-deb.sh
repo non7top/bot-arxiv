@@ -29,7 +29,7 @@ tar -xzf "$archive" -C "$work/unpacked" --strip-components=1
 
 doc="$work/pkg/usr/share/doc/agent-session-grep"
 install -d "$work/pkg/DEBIAN" "$work/pkg/usr/bin" "$doc"
-install -m 0755 "$work/unpacked/agent-session-grep" "$work/pkg/usr/bin/agent-session-grep"
+install -m 0755 "$work/unpacked/bin/agent-session-grep" "$work/pkg/usr/bin/agent-session-grep"
 ln -s agent-session-grep "$work/pkg/usr/bin/asg"
 for f in README.md CHANGELOG.md SECURITY.md NOTICE LICENSE-MIT LICENSE-APACHE \
   THIRD-PARTY-DEPENDENCIES.csv; do

@@ -270,7 +270,8 @@ def _release_members(
     dependency_csv: Path,
     archive_root: str,
 ) -> list[tuple[str, bytes, int]]:
-    inputs = [(binary.name, binary, 0o755)]
+    # mise puts only bin/ on PATH when it exists, keeping the documents off it.
+    inputs = [(f"bin/{binary.name}", binary, 0o755)]
     inputs.extend((name, workspace / name, 0o644) for name in REQUIRED_DOCUMENTS)
     inputs.extend(
         (

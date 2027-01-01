@@ -148,7 +148,7 @@ class BuildManifestTests(unittest.TestCase):
             self.workspace, self.metadata, "0.1.0", inventory_dir
         )
         required_tail = {
-            "agent-session-grep",
+            "bin/agent-session-grep",
             "README.md",
             "LICENSE-MIT",
             "LICENSE-APACHE",
@@ -208,7 +208,7 @@ class BuildManifestTests(unittest.TestCase):
                 else:
                     with tarfile.open(first_archive, "r:gz") as archive:
                         names = archive.getnames()
-                self.assertEqual({Path(name).name for name in names}, required_tail)
+                self.assertEqual({name.split("/", 1)[1] for name in names}, required_tail)
                 self.assertTrue(all(name.startswith("agent-session-grep-v0.1.0-") for name in names))
 
     def test_checksum_file_is_sorted_and_does_not_hash_itself(self) -> None:
